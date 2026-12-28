@@ -26,6 +26,22 @@ test('the fallback brief carries the measured numbers and no placeholder', () =>
   assert.doesNotMatch(result.body_md, /undefined|NaN|\[object Object\]/);
 });
 
+test('a snapshot that changed values says how many, and rebuilds from the corrected one', () => {
+    const corrected = { ...metrics, corrections: { total: 3, players: 2, by_field: { total_points: 2, minutes: 1 } } };
+  const { body_md: body } = compose({ metrics: corrected, mode: 'fallback', maxWords: 180 });
+  assert.match(body, /changed 3 values on 2 players/);
+  assert.match(body, /total_points \(2\)/);
+  assert.match(body, /ops\.correction/);
+  assert.doesNotMatch(body, /rebuilt from the corrected snapshot/);
+});
+
+test('a snapshot with nothing changed says so instead of omitting the section', () => {
+    const quiet = { ...metrics, corrections: { total: 0, players: 0, by_field: {} } };
+  const { body_md: body } = compose({ metrics: quiet, mode: 'fallback', maxWords: 180 });
+  assert.match(body, /Nothing moved/);
+  assert.doesNotMatch(body, /changed 0 values/);
+});
+
 test('with no earlier gameweek the price check is reported as not applicable, not as zero', () => {
   const body = templateBrief(metrics);
   assert.match(body, /No earlier gameweek is staged/);
@@ -46,6 +62,32 @@ test('a failed model call falls back and says why', () => {
   assert.equal(result.model_mode, 'fallback_after_model_error');
   assert.match(result.fallback_reason, /HTTP 429/);
   assert.match(result.body_md, /691 players/);
+});
+
+test('a model answer that states a figure the metrics do not contain is rejected', () => {
+  // A real qwen2.5:0.5b answer invented "a coverage percentage of 99.3%".
+  const invented = 'Gameweek 16 produced 921 points, with a coverage percentage of 99.3%.';
+  const result = compose({ metrics, mode: 'live', maxWords: 180,
+    item: { choices: [{ message: { content: invented } }] } });
+  assert.equal(result.model_mode, 'fallback_after_model_error');
+  assert.match(result.fallback_reason, /figure the metrics do not contain: 99\.3/);
+  assert.doesNotMatch(result.body_md, /99\.3/);
+});
+
+test('a model answer that names a month is rejected, because the metrics carry no dates', () => {
+  const dated = 'The season started on 16th December and Barnes scored 18 points.';
+  const result = compose({ metrics, mode: 'live', maxWords: 180,
+    item: { choices: [{ message: { content: dated } }] } });
+  assert.equal(result.model_mode, 'fallback_after_model_error');
+  assert.match(result.fallback_reason, /names a month \(December\)/);
+});
+
+test('a model answer that only restates measured figures is accepted', () => {
+  const honest = 'Gameweek 16 produced 921 points across 691 players, and Barnes led with 18.';
+  const result = compose({ metrics, mode: 'live', maxWords: 180,
+    item: { choices: [{ message: { content: honest } }] } });
+  assert.equal(result.model_mode, 'live');
+  assert.equal(result.body_md, honest);
 });
 
 test('a model answer containing an unresolved value is rejected', () => {

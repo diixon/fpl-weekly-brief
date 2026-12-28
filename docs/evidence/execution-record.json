@@ -1,0 +1,8 @@
+{
+  "execution_id": 15,
+  "workflow_id": "PXVU2Q7DUO9dTbXD",
+  "status": "success",
+  "started_at": "2026-12-28 04:53:09.141",
+  "stopped_at": "2026-12-28 04:53:17.894",
+  "note": "Exported from n8n's SQLite database. The raw execution payload is n8n's flattened format; node-level detail is visible in the workflow JSON and in ops.run_log."
+}
