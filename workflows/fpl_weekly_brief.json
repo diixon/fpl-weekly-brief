@@ -1,0 +1,1099 @@
+{
+  "name": "FPL weekly brief",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "weeks",
+              "weeksInterval": 1,
+              "triggerAtDay": [
+                "1"
+              ],
+              "triggerAtHour": 6,
+              "triggerAtMinute": 0
+            }
+          ]
+        }
+      },
+      "id": "d02f2d69-6d0b-5dbc-9b3d-b990b925bed0",
+      "name": "poller",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        0
+      ]
+    },
+    {
+      "parameters": {},
+      "id": "3a672294-7a0f-5b50-8714-091b52419d5f",
+      "name": "run now",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "database",
+        "operation": "executeQuery",
+        "query": "-- Parameters, in order: workflow, season, gameweek, model_mode.\n--\n-- The header names the parameters without the $n prefix on purpose: the n8n Postgres\n-- node hands the query to pg-promise, which substitutes values into every $n it\n-- finds, comments included. A multi-line value sitting in a comment line ends the\n-- comment early and the rest of the value is parsed as SQL. See docs/adr/0007.\ninsert into ops.run_log (workflow, season, gameweek, status, model_mode)\nvalues ($1::text, $2::text, $3::int, 'started', $4::text)\nreturning run_id;",
+        "options": {
+          "queryReplacement": "={{ [ 'fpl-weekly-brief', '2026/27', null, $env.AI_MODE || 'auto' ] }}"
+        }
+      },
+      "id": "8b4ca520-101d-5f6b-a8ed-0e5fffb469c9",
+      "name": "0 run start",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.2,
+      "position": [
+        220,
+        0
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "fpl-postgres",
+          "name": "fpl postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "resource": "database",
+        "operation": "executeQuery",
+        "query": "-- Parameters, in order: service, season.\n--\n-- The header names the parameters without the $n prefix on purpose: the n8n Postgres\n-- node hands the query to pg-promise, which substitutes values into every $n it\n-- finds, comments included. A multi-line value sitting in a comment line ends the\n-- comment early and the rest of the value is parsed as SQL. See docs/adr/0007.\n-- Read-only state for the run decision: is the API usable, and which gameweek was\n-- last published. No threshold and no service name is written here; both arrive as\n-- parameters, the breaker row keeps the values it was opened with.\nselect jsonb_build_object(\n           'breaker_allowed', ops.cb_allow($1::text),\n           'breaker_state', coalesce((select c.state from ops.api_circuit c where c.service = $1::text), 'closed'),\n           'breaker_failures', coalesce((select c.consecutive_failures from ops.api_circuit c where c.service = $1::text), 0),\n           'breaker_retry_after', (select case when c.state = 'open' and c.opened_at is not null\n                                               then c.opened_at + make_interval(secs => c.cooldown_seconds)\n                                               else null end\n                                     from ops.api_circuit c where c.service = $1::text),\n           'last_published_gameweek', (select max(b.gameweek) from marts.weekly_brief b where b.season = $2::text)\n       ) as state;",
+        "options": {
+          "queryReplacement": "={{ [ 'fpl_api', '2026/27' ] }}"
+        }
+      },
+      "id": "24d0be49-14f8-5bbb-a629-2db73eb7317f",
+      "name": "1 state",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.2,
+      "position": [
+        440,
+        0
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "fpl-postgres",
+          "name": "fpl postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "d7ee95cb-ac03-5696-86bc-af4aac2ba9de",
+              "leftValue": "={{ $json.state.breaker_allowed }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "9f47fa32-c40f-5384-8cd4-c0be72090925",
+      "name": "2 api usable?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        660,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// FPL API client: bounded retries, full jitter, explicit timeout.\n// Returns the parsed body and the attempt count so ops.run_log records how hard the\n// API had to be pushed. Throws ApiUnavailableError when every attempt fails; the\n// workflow's error branch records that against the circuit breaker.\n// Injected verbatim into the \"2 fetch\" Code node by src/build_workflow.py, and loaded\n// directly by scripts/run_snippet.mjs and tests/fetch_fpl.test.mjs.\n\nconst RETRY_DEFAULTS = { maxAttempts: 4, baseDelayMs: 500, capDelayMs: 8000 };\n\nclass ApiUnavailableError extends Error {\n  constructor(message, details) {\n    super(message);\n    this.name = 'ApiUnavailableError';\n    this.attempts = details.attempts;\n    this.delays_ms = details.delays_ms;\n  }\n}\n\nfunction retryCeiling(attempt, cfg) {\n  return Math.min(cfg.capDelayMs, cfg.baseDelayMs * Math.pow(2, attempt - 1));\n}\n\n// Full jitter: a uniform draw between 0 and the exponential ceiling. Correlated\n// retries from several runs would otherwise hit the API in lockstep.\nfunction retryDelay(attempt, cfg, random) {\n  return Math.floor(random() * retryCeiling(attempt, cfg));\n}\n\n// The two endpoints this client calls have different contracts: bootstrap-static\n// returns elements, events and teams; /event/{gw}/live/ returns elements only. The\n// caller states which fields it needs, so a truncated response fails here rather than\n// three nodes later.\nconst BOOTSTRAP_FIELDS = ['elements', 'events', 'teams'];\n\nfunction assertFplPayload(body, required) {\n  if (!body || typeof body !== 'object') {\n    throw new Error('response was not a JSON object');\n  }\n  for (const field of required) {\n    if (!Array.isArray(body[field])) {\n      throw new Error(`response has no ${field} array`);\n    }\n  }\n  if (required.includes('elements') && body.elements.length === 0) {\n    throw new Error('response has an empty elements array');\n  }\n}\n\nasync function fetchFpl(args) {\n  const cfg = Object.assign({}, RETRY_DEFAULTS, args.retry || {});\n  const random = args.random || Math.random;\n  const sleep = args.sleep || ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));\n  const request = args.request || ((opts) => this.helpers.httpRequest(opts));\n  const delays = [];\n  let lastError;\n\n  for (let attempt = 1; attempt <= cfg.maxAttempts; attempt += 1) {\n    try {\n      const response = await request({\n        method: 'GET',\n        url: args.url,\n        json: true,\n        timeout: args.timeoutMs,\n        returnFullResponse: true,\n      });\n      const body = response && response.body !== undefined ? response.body : response;\n      const status = response && response.statusCode ? response.statusCode : 200;\n      assertFplPayload(body, args.required || BOOTSTRAP_FIELDS);\n      return {\n        payload: body,\n        attempts: attempt,\n        delays_ms: delays,\n        http_status: status,\n        fetched_at: new Date().toISOString(),\n      };\n    } catch (err) {\n      lastError = err;\n      if (attempt === cfg.maxAttempts) break;\n      const wait = retryDelay(attempt, cfg, random);\n      delays.push(wait);\n      await sleep(wait);\n    }\n  }\n\n  const reason = lastError && lastError.message ? lastError.message : String(lastError);\n  throw new ApiUnavailableError(\n    `FPL API unavailable after ${cfg.maxAttempts} attempts: ${reason}`,\n    { attempts: cfg.maxAttempts, delays_ms: delays },\n  );\n}\n\nif (typeof module !== 'undefined' && module.exports) {\n  module.exports = { fetchFpl, retryDelay, retryCeiling, assertFplPayload, ApiUnavailableError, RETRY_DEFAULTS, BOOTSTRAP_FIELDS };\n}\n\nconst settings = {\n  \"url\": \"https://fantasy.premierleague.com/api/bootstrap-static/\",\n  \"timeoutMs\": 15000,\n  \"retry\": {\n    \"max_attempts\": 4,\n    \"base_delay_ms\": 500,\n    \"cap_delay_ms\": 8000\n  }\n};\n\nreturn [{ json: await fetchFpl.call(this, settings) }];"
+      },
+      "id": "c04aa4f0-b119-543a-87b4-a4a07de6cedb",
+      "name": "3 fetch",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        880,
+        -120
+      ],
+      "retryOnFail": false,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Chooses which gameweek the run reports on: the newest gameweek the API marks\n// finished whose deadline has passed. The schedule only decides when we look; this\n// rule decides what is reportable, which is why a missed run catches up instead of\n// reporting the wrong week.\n\nfunction pickGameweek(args) {\n  const events = args.payload && Array.isArray(args.payload.events) ? args.payload.events : [];\n  const now = args.now ? new Date(args.now) : new Date();\n  const candidates = events\n    .filter((e) => e && e.finished === true && e.deadline_time && new Date(e.deadline_time) <= now)\n    .sort((a, b) => b.id - a.id);\n\n  if (candidates.length === 0) {\n    return { gameweek: null, reason: 'no finished gameweek with a past deadline' };\n  }\n  const target = candidates[0];\n  return {\n    gameweek: target.id,\n    name: target.name || null,\n    deadline: target.deadline_time || null,\n  };\n}\n\n// A run is worth doing only for a gameweek that has not been published yet.\n// Without this, a retry or a manual run would produce a second brief for the same week.\nfunction shouldPublish(args) {\n  const target = args.gameweek;\n  const last = args.lastPublishedGameweek;\n  if (target === null || target === undefined) {\n    return { publish: false, reason: 'no reportable gameweek' };\n  }\n  if (last !== null && last !== undefined && target <= last) {\n    return { publish: false, reason: `gameweek ${target} already published (latest is ${last})` };\n  }\n  return { publish: true, reason: 'new gameweek' };\n}\n\nif (typeof module !== 'undefined' && module.exports) {\n  module.exports = { pickGameweek, shouldPublish };\n}\n\nconst SEASON = '2026/27';\n\nconst state = $('1 state').first().json.state;\n\nconst picked = pickGameweek({ payload: $json.payload, now: new Date().toISOString() });\n\nconst gate = shouldPublish({ gameweek: picked.gameweek, lastPublishedGameweek: state.last_published_gameweek });\n\nreturn [{ json: {\n\n  payload: $json.payload,\n\n  attempts: $json.attempts,\n\n  http_status: $json.http_status,\n\n  fetched_at: $json.fetched_at,\n\n  season: SEASON,\n\n  endpoint: 'bootstrap-static',\n\n  gameweek: picked.gameweek,\n\n  gameweek_name: picked.name,\n\n  publish: gate.publish,\n\n  reason: gate.reason,\n\n  params: [ 'bootstrap-static', SEASON, picked.gameweek, JSON.stringify($json.payload), $json.fetched_at, $json.http_status, $json.attempts ],\n\n} }];"
+      },
+      "id": "f9632e16-d331-51b8-8dd8-621c36888a6f",
+      "name": "4 pick gameweek",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1100,
+        -120
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "87b95d8b-da1e-59d4-ae69-a4e95795dba0",
+              "leftValue": "={{ $json.publish && $json.gameweek !== null }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "d368427c-6a0f-50d0-b795-b6f0276ca94e",
+      "name": "5 publish?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1320,
+        -120
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "database",
+        "operation": "executeQuery",
+        "query": "-- Parameters, in order: endpoint, season, gameweek, payload (jsonb), fetched_at,\n-- http_status, attempts.\n--\n-- The header names the parameters without the $n prefix on purpose: the n8n Postgres\n-- node hands the query to pg-promise, which substitutes values into every $n it\n-- finds, comments included. A multi-line value sitting in a comment line ends the\n-- comment early and the rest of the value is parsed as SQL. See docs/adr/0007.\n-- Landing is append-only and idempotent. The hash is computed here, over the canonical\n-- jsonb text, so key order and whitespace from the API cannot fake a new snapshot.\nwith doc as (\n    select $4::jsonb as payload,\n           encode(sha256(convert_to(($4::jsonb)::text, 'UTF8')), 'hex') as sha\n),\ninserted as (\n    insert into raw.api_snapshot\n        (endpoint, season, gameweek, payload, payload_sha256, fetched_at, http_status, attempts)\n    select $1::text, $2::text, $3::int, d.payload, d.sha, $5::timestamptz, $6::int, $7::int\n      from doc d\n    on conflict on constraint api_snapshot_identity do nothing\n    returning snapshot_id\n)\nselect coalesce(\n           (select snapshot_id from inserted),\n           (select s.snapshot_id\n              from raw.api_snapshot s, doc d\n             where s.endpoint = $1::text\n               and s.season = $2::text\n               and s.gameweek = $3::int\n               and s.payload_sha256 = d.sha)\n       ) as snapshot_id,\n       exists (select 1 from inserted) as inserted;",
+        "options": {
+          "queryReplacement": "={{ $json.params }}"
+        }
+      },
+      "id": "eff6f4fc-d87a-5125-92a2-cb02a95f6cb9",
+      "name": "6 land raw",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.2,
+      "position": [
+        1540,
+        -240
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "fpl-postgres",
+          "name": "fpl postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// FPL API client: bounded retries, full jitter, explicit timeout.\n// Returns the parsed body and the attempt count so ops.run_log records how hard the\n// API had to be pushed. Throws ApiUnavailableError when every attempt fails; the\n// workflow's error branch records that against the circuit breaker.\n// Injected verbatim into the \"2 fetch\" Code node by src/build_workflow.py, and loaded\n// directly by scripts/run_snippet.mjs and tests/fetch_fpl.test.mjs.\n\nconst RETRY_DEFAULTS = { maxAttempts: 4, baseDelayMs: 500, capDelayMs: 8000 };\n\nclass ApiUnavailableError extends Error {\n  constructor(message, details) {\n    super(message);\n    this.name = 'ApiUnavailableError';\n    this.attempts = details.attempts;\n    this.delays_ms = details.delays_ms;\n  }\n}\n\nfunction retryCeiling(attempt, cfg) {\n  return Math.min(cfg.capDelayMs, cfg.baseDelayMs * Math.pow(2, attempt - 1));\n}\n\n// Full jitter: a uniform draw between 0 and the exponential ceiling. Correlated\n// retries from several runs would otherwise hit the API in lockstep.\nfunction retryDelay(attempt, cfg, random) {\n  return Math.floor(random() * retryCeiling(attempt, cfg));\n}\n\n// The two endpoints this client calls have different contracts: bootstrap-static\n// returns elements, events and teams; /event/{gw}/live/ returns elements only. The\n// caller states which fields it needs, so a truncated response fails here rather than\n// three nodes later.\nconst BOOTSTRAP_FIELDS = ['elements', 'events', 'teams'];\n\nfunction assertFplPayload(body, required) {\n  if (!body || typeof body !== 'object') {\n    throw new Error('response was not a JSON object');\n  }\n  for (const field of required) {\n    if (!Array.isArray(body[field])) {\n      throw new Error(`response has no ${field} array`);\n    }\n  }\n  if (required.includes('elements') && body.elements.length === 0) {\n    throw new Error('response has an empty elements array');\n  }\n}\n\nasync function fetchFpl(args) {\n  const cfg = Object.assign({}, RETRY_DEFAULTS, args.retry || {});\n  const random = args.random || Math.random;\n  const sleep = args.sleep || ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));\n  const request = args.request || ((opts) => this.helpers.httpRequest(opts));\n  const delays = [];\n  let lastError;\n\n  for (let attempt = 1; attempt <= cfg.maxAttempts; attempt += 1) {\n    try {\n      const response = await request({\n        method: 'GET',\n        url: args.url,\n        json: true,\n        timeout: args.timeoutMs,\n        returnFullResponse: true,\n      });\n      const body = response && response.body !== undefined ? response.body : response;\n      const status = response && response.statusCode ? response.statusCode : 200;\n      assertFplPayload(body, args.required || BOOTSTRAP_FIELDS);\n      return {\n        payload: body,\n        attempts: attempt,\n        delays_ms: delays,\n        http_status: status,\n        fetched_at: new Date().toISOString(),\n      };\n    } catch (err) {\n      lastError = err;\n      if (attempt === cfg.maxAttempts) break;\n      const wait = retryDelay(attempt, cfg, random);\n      delays.push(wait);\n      await sleep(wait);\n    }\n  }\n\n  const reason = lastError && lastError.message ? lastError.message : String(lastError);\n  throw new ApiUnavailableError(\n    `FPL API unavailable after ${cfg.maxAttempts} attempts: ${reason}`,\n    { attempts: cfg.maxAttempts, delays_ms: delays },\n  );\n}\n\nif (typeof module !== 'undefined' && module.exports) {\n  module.exports = { fetchFpl, retryDelay, retryCeiling, assertFplPayload, ApiUnavailableError, RETRY_DEFAULTS, BOOTSTRAP_FIELDS };\n}\n\nconst picked = $('4 pick gameweek').first().json;\n\nconst settings = {\n  \"urlTemplate\": \"https://fantasy.premierleague.com/api/event/{gameweek}/live/\",\n  \"timeoutMs\": 15000,\n  \"retry\": {\n    \"max_attempts\": 4,\n    \"base_delay_ms\": 500,\n    \"cap_delay_ms\": 8000\n  },\n  \"required\": [\n    \"elements\"\n  ]\n};\n\nconst url = settings.urlTemplate.replace('{gameweek}', String(picked.gameweek));\n\nconst live = await fetchFpl.call(this, { url, timeoutMs: settings.timeoutMs, retry: settings.retry, required: settings.required });\n\nreturn [{ json: { payload: live.payload, attempts: live.attempts, http_status: live.http_status, fetched_at: live.fetched_at,\n\n  params: [ 'event-live', picked.season, picked.gameweek, JSON.stringify(live.payload), live.fetched_at, live.http_status, live.attempts ] } }];"
+      },
+      "id": "cd55a765-f583-5164-ab48-00be95f8d40e",
+      "name": "6b live fetch",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1650,
+        -240
+      ],
+      "retryOnFail": false,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "resource": "database",
+        "operation": "executeQuery",
+        "query": "-- Parameters, in order: endpoint, season, gameweek, payload (jsonb), fetched_at,\n-- http_status, attempts.\n--\n-- The header names the parameters without the $n prefix on purpose: the n8n Postgres\n-- node hands the query to pg-promise, which substitutes values into every $n it\n-- finds, comments included. A multi-line value sitting in a comment line ends the\n-- comment early and the rest of the value is parsed as SQL. See docs/adr/0007.\n-- Landing is append-only and idempotent. The hash is computed here, over the canonical\n-- jsonb text, so key order and whitespace from the API cannot fake a new snapshot.\nwith doc as (\n    select $4::jsonb as payload,\n           encode(sha256(convert_to(($4::jsonb)::text, 'UTF8')), 'hex') as sha\n),\ninserted as (\n    insert into raw.api_snapshot\n        (endpoint, season, gameweek, payload, payload_sha256, fetched_at, http_status, attempts)\n    select $1::text, $2::text, $3::int, d.payload, d.sha, $5::timestamptz, $6::int, $7::int\n      from doc d\n    on conflict on constraint api_snapshot_identity do nothing\n    returning snapshot_id\n)\nselect coalesce(\n           (select snapshot_id from inserted),\n           (select s.snapshot_id\n              from raw.api_snapshot s, doc d\n             where s.endpoint = $1::text\n               and s.season = $2::text\n               and s.gameweek = $3::int\n               and s.payload_sha256 = d.sha)\n       ) as snapshot_id,\n       exists (select 1 from inserted) as inserted;",
+        "options": {
+          "queryReplacement": "={{ $json.params }}"
+        }
+      },
+      "id": "831422f6-1233-5d7d-8a15-46ffb41926c8",
+      "name": "6c land live",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.2,
+      "position": [
+        1760,
+        -240
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "fpl-postgres",
+          "name": "fpl postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const picked = $('4 pick gameweek').first().json;\n\nreturn [{ json: { params: [ $('6 land raw').first().json.snapshot_id, picked.season, picked.gameweek ] } }];"
+      },
+      "id": "9f3413ac-24c4-5c02-a057-24eaaf5b69e4",
+      "name": "7 stage params",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1870,
+        -240
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "database",
+        "operation": "executeQuery",
+        "query": "-- Parameters, in order: snapshot_id, season, gameweek.\n--\n-- The header names the parameters without the $n prefix on purpose: the n8n Postgres\n-- node hands the query to pg-promise, which substitutes values into every $n it\n-- finds, comments included. A multi-line value sitting in a comment line ends the\n-- comment early and the rest of the value is parsed as SQL. See docs/adr/0007.\n-- One statement, four tables: a data-modifying CTE keeps the staging load atomic, so a\n-- reader never sees players without their teams. Re-running the same snapshot and\n-- gameweek updates the rows in place.\nwith src as (\n    select s.payload\n      from raw.api_snapshot s\n     where s.snapshot_id = $1::bigint\n),\nteams as (\n    insert into stg.team (season, gameweek, team_id, name, short_name, strength)\n    select $2::text, $3::int,\n           (t ->> 'id')::int,\n           t ->> 'name',\n           t ->> 'short_name',\n           (t ->> 'strength')::int\n      from src, jsonb_array_elements(src.payload -> 'teams') t\n    on conflict (season, gameweek, team_id) do update\n        set name       = excluded.name,\n            short_name = excluded.short_name,\n            strength   = excluded.strength\n    returning 1\n),\npositions as (\n    insert into stg.position (season, gameweek, position_id, short_name, singular_name)\n    select $2::text, $3::int,\n           (p ->> 'id')::int,\n           p ->> 'singular_name_short',\n           p ->> 'singular_name'\n      from src, jsonb_array_elements(src.payload -> 'element_types') p\n    on conflict (season, gameweek, position_id) do update\n        set short_name    = excluded.short_name,\n            singular_name = excluded.singular_name\n    returning 1\n),\nevents as (\n    insert into stg.event (season, gameweek, name, deadline_time, finished, average_score, highest_score)\n    select $2::text, $3::int,\n           e ->> 'name',\n           (e ->> 'deadline_time')::timestamptz,\n           coalesce((e ->> 'finished')::boolean, false),\n           nullif(coalesce(e ->> 'average_entry_score', e ->> 'average_score'), '')::int,\n           nullif(e ->> 'highest_score', '')::int\n      from src, jsonb_array_elements(src.payload -> 'events') e\n     where (e ->> 'id')::int = $3::int\n    on conflict (season, gameweek) do update\n        set name          = excluded.name,\n            deadline_time = excluded.deadline_time,\n            finished      = excluded.finished,\n            average_score = excluded.average_score,\n            highest_score = excluded.highest_score\n    returning 1\n),\nplayers as (\n    insert into stg.player (\n        season, gameweek, player_id, web_name, first_name, second_name, team_id, position_id,\n        price, price_change_event, price_change_start, selected_by_percent, total_points,\n        event_points, minutes, goals_scored, assists, clean_sheets, bonus, bps, status, news,\n        news_added, chance_of_playing_next, form, points_per_game, transfers_in_event,\n        transfers_out_event, expected_goal_involvements, ict_index)\n    select $2::text, $3::int,\n           (p ->> 'id')::int,\n           p ->> 'web_name',\n           p ->> 'first_name',\n           p ->> 'second_name',\n           (p ->> 'team')::int,\n           (p ->> 'element_type')::int,\n           (p ->> 'now_cost')::numeric / 10,\n           nullif(p ->> 'cost_change_event', '')::numeric / 10,\n           nullif(p ->> 'cost_change_start', '')::numeric / 10,\n           nullif(p ->> 'selected_by_percent', '')::numeric,\n           nullif(p ->> 'total_points', '')::int,\n           nullif(p ->> 'event_points', '')::int,\n           nullif(p ->> 'minutes', '')::int,\n           nullif(p ->> 'goals_scored', '')::int,\n           nullif(p ->> 'assists', '')::int,\n           nullif(p ->> 'clean_sheets', '')::int,\n           nullif(p ->> 'bonus', '')::int,\n           nullif(p ->> 'bps', '')::int,\n           p ->> 'status',\n           nullif(p ->> 'news', ''),\n           nullif(p ->> 'news_added', '')::timestamptz,\n           nullif(p ->> 'chance_of_playing_next_round', '')::int,\n           nullif(p ->> 'form', '')::numeric,\n           nullif(p ->> 'points_per_game', '')::numeric,\n           nullif(p ->> 'transfers_in_event', '')::bigint,\n           nullif(p ->> 'transfers_out_event', '')::bigint,\n           nullif(p ->> 'expected_goal_involvements', '')::numeric,\n           nullif(p ->> 'ict_index', '')::numeric\n      from src, jsonb_array_elements(src.payload -> 'elements') p\n    on conflict (season, gameweek, player_id) do update\n        set web_name                   = excluded.web_name,\n            team_id                    = excluded.team_id,\n            position_id                = excluded.position_id,\n            price                      = excluded.price,\n            price_change_event         = excluded.price_change_event,\n            price_change_start         = excluded.price_change_start,\n            selected_by_percent        = excluded.selected_by_percent,\n            total_points               = excluded.total_points,\n            event_points               = excluded.event_points,\n            minutes                    = excluded.minutes,\n            goals_scored               = excluded.goals_scored,\n            assists                    = excluded.assists,\n            clean_sheets               = excluded.clean_sheets,\n            bonus                      = excluded.bonus,\n            bps                        = excluded.bps,\n            status                     = excluded.status,\n            news                       = excluded.news,\n            news_added                 = excluded.news_added,\n            chance_of_playing_next     = excluded.chance_of_playing_next,\n            form                       = excluded.form,\n            points_per_game            = excluded.points_per_game,\n            transfers_in_event         = excluded.transfers_in_event,\n            transfers_out_event        = excluded.transfers_out_event,\n            expected_goal_involvements = excluded.expected_goal_involvements,\n            ict_index                  = excluded.ict_index\n    returning 1\n)\nselect (select count(*) from players) as players,\n       (select count(*) from teams)   as teams,\n       (select count(*) from positions) as positions,\n       (select count(*) from events)  as events;",
+        "options": {
+          "queryReplacement": "={{ $json.params }}"
+        }
+      },
+      "id": "175f0a49-c1ce-542e-8271-8a9dcb2f6d1b",
+      "name": "8 stage",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.2,
+      "position": [
+        1980,
+        -240
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "fpl-postgres",
+          "name": "fpl postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const picked = $('4 pick gameweek').first().json;\n\nreturn [{ json: { params: [ $('6c land live').first().json.snapshot_id, picked.season, picked.gameweek ] } }];"
+      },
+      "id": "b51bb856-9d00-542e-9f16-c64b0b9be37c",
+      "name": "8b live stage params",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2090,
+        -240
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "database",
+        "operation": "executeQuery",
+        "query": "-- Parameters, in order: snapshot_id, season, gameweek.\n--\n-- The header names the parameters without the $n prefix on purpose: the n8n Postgres\n-- node hands the query to pg-promise, which substitutes values into every $n it\n-- finds, comments included. A multi-line value sitting in a comment line ends the\n-- comment early and the rest of the value is parsed as SQL. See docs/adr/0007.\n-- The live endpoint is the only honest source for \"this gameweek\": minutes, points and\n-- bonus per player for that week alone. One statement, so a reader never sees a half\n-- loaded week.\n--\n-- The CTE is not decoration: an n8n Postgres node that returns no rows ends the branch\n-- without an error, so a plain INSERT ... ON CONFLICT would stop the workflow dead here\n-- and report success. Returning one count row keeps the branch alive.\nwith staged as (\ninsert into stg.player_event (\n    season, gameweek, player_id, minutes, points, bonus, bps, goals_scored, assists,\n    clean_sheets, goals_conceded, saves, yellow_cards, red_cards,\n    expected_goal_involvements, in_dreamteam)\nselect $2::text, $3::int,\n       (e ->> 'id')::int,\n       nullif(e -> 'stats' ->> 'minutes', '')::int,\n       nullif(e -> 'stats' ->> 'total_points', '')::int,\n       nullif(e -> 'stats' ->> 'bonus', '')::int,\n       nullif(e -> 'stats' ->> 'bps', '')::int,\n       nullif(e -> 'stats' ->> 'goals_scored', '')::int,\n       nullif(e -> 'stats' ->> 'assists', '')::int,\n       nullif(e -> 'stats' ->> 'clean_sheets', '')::int,\n       nullif(e -> 'stats' ->> 'goals_conceded', '')::int,\n       nullif(e -> 'stats' ->> 'saves', '')::int,\n       nullif(e -> 'stats' ->> 'yellow_cards', '')::int,\n       nullif(e -> 'stats' ->> 'red_cards', '')::int,\n       nullif(e -> 'stats' ->> 'expected_goal_involvements', '')::numeric,\n       coalesce((e -> 'stats' ->> 'in_dreamteam')::boolean, false)\n  from raw.api_snapshot s,\n       jsonb_array_elements(s.payload -> 'elements') e\n where s.snapshot_id = $1::bigint\non conflict (season, gameweek, player_id) do update\n   set minutes      = excluded.minutes,\n       points       = excluded.points,\n       bonus        = excluded.bonus,\n       bps          = excluded.bps,\n       goals_scored = excluded.goals_scored,\n       assists      = excluded.assists,\n       clean_sheets = excluded.clean_sheets,\n       goals_conceded = excluded.goals_conceded,\n       saves        = excluded.saves,\n       yellow_cards = excluded.yellow_cards,\n       red_cards    = excluded.red_cards,\n       expected_goal_involvements = excluded.expected_goal_involvements,\n       in_dreamteam = excluded.in_dreamteam\n    returning 1\n)\nselect count(*) as players_staged from staged;",
+        "options": {
+          "queryReplacement": "={{ $json.params }}"
+        }
+      },
+      "id": "75cd3b1b-0bf6-5540-b3b6-382a35b43956",
+      "name": "8c stage live",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.2,
+      "position": [
+        2200,
+        -240
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "fpl-postgres",
+          "name": "fpl postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const picked = $('4 pick gameweek').first().json;\n\nreturn [{ json: { params: [ picked.season, picked.gameweek ] } }];"
+      },
+      "id": "e92f04bc-8470-502b-b5f6-fa169f81605e",
+      "name": "9 metrics params",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2310,
+        -240
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "database",
+        "operation": "executeQuery",
+        "query": "-- Parameters, in order: season, gameweek.\n--\n-- The header names the parameters without the $n prefix on purpose: the n8n Postgres\n-- node hands the query to pg-promise, which substitutes values into every $n it\n-- finds, comments included. A multi-line value sitting in a comment line ends the\n-- comment early and the rest of the value is parsed as SQL. See docs/adr/0007.\n-- One row, one JSON document: everything the brief is allowed to mention. The model\n-- never sees the database, only this document, so every number in the text is\n-- traceable to this query.\nwith cfg as (\n    select max(case when key = 'notable_price_move'     then (value #>> '{}')::numeric end) as price_move,\n           max(case when key = 'notable_ownership_move' then (value #>> '{}')::numeric end) as ownership_move,\n           max(case when key = 'dq_mismatch_alert_pct'  then (value #>> '{}')::numeric end) as dq_alert_pct\n      from ops.config\n),\nev as (\n    select e.name, e.deadline_time, e.finished, e.average_score, e.highest_score\n      from stg.event e\n     where e.season = $1::text and e.gameweek = $2::int\n),\npl as (\n    select p.player_id, p.web_name, p.team, p.position, p.price, p.price_change_event,\n           p.selected_by_percent, p.week_minutes, p.week_points, p.week_bonus, p.week_bps,\n           p.status, p.news, p.chance_of_playing_next, p.transfers_in_event, p.transfers_out_event\n      from marts.gw_player p\n     where p.season = $1::text and p.gameweek = $2::int\n),\ndq as (\n    select count(*) filter (where d.price_prev is not null)                             as comparable,\n           count(*) filter (where d.price_prev is not null and not d.price_delta_agrees) as mismatched,\n           count(*) filter (where abs(coalesce(d.ownership_delta, 0)) >= (select ownership_move from cfg)) as notable_ownership\n      from marts.gw_delta d\n     where d.season = $1::text and d.gameweek = $2::int\n),\ntotals as (\n    select count(*)                                                        as squad_size,\n           count(week_points)                                              as with_event_row,\n           count(*) filter (where coalesce(week_minutes, 0) > 0)           as played,\n           count(*) filter (where coalesce(week_minutes, 0) = 0)           as blanked,\n           coalesce(sum(week_points), 0)                                   as points_total,\n           round(coalesce(avg(week_points) filter (where coalesce(week_minutes, 0) > 0), 0), 1) as points_avg,\n           coalesce(max(week_points), 0)                                   as points_best\n      from pl\n)\nselect jsonb_build_object(\n           'season', $1::text,\n           'gameweek', $2::int,\n           'gameweek_name', (select name from ev),\n           'deadline', (select deadline_time from ev),\n           'finished', (select finished from ev),\n           'official_average_score', (select average_score from ev),\n           'official_highest_score', (select highest_score from ev),\n           'squad_size', (select squad_size from totals),\n           'players_with_event_row', (select with_event_row from totals),\n           'players_with_minutes', (select played from totals),\n           'players_blanked', (select blanked from totals),\n           'points_total', (select points_total from totals),\n           'points_average', (select points_avg from totals),\n           'points_best', (select points_best from totals),\n           'top_scorers', coalesce((select jsonb_agg(x) from (\n                select jsonb_build_object('name', web_name, 'team', team, 'position', position,\n                                          'points', week_points, 'price', price, 'minutes', week_minutes) as x\n                  from pl\n                 where week_points is not null\n                 order by week_points desc, week_bps desc\n                 limit 5) s), '[]'::jsonb),\n           'price_risers', coalesce((select jsonb_agg(x) from (\n                select jsonb_build_object('name', web_name, 'team', team, 'price', price,\n                                          'change', price_change_event) as x\n                  from pl\n                 where coalesce(price_change_event, 0) > 0\n                 order by price_change_event desc, web_name\n                 limit 5) s), '[]'::jsonb),\n           'price_fallers', coalesce((select jsonb_agg(x) from (\n                select jsonb_build_object('name', web_name, 'team', team, 'price', price,\n                                          'change', price_change_event) as x\n                  from pl\n                 where coalesce(price_change_event, 0) < 0\n                 order by price_change_event asc, web_name\n                 limit 5) s), '[]'::jsonb),\n           'most_transferred_in', coalesce((select jsonb_agg(x) from (\n                select jsonb_build_object('name', web_name, 'team', team, 'net_managers',\n                                          coalesce(transfers_in_event, 0) - coalesce(transfers_out_event, 0)) as x\n                  from pl\n                 order by coalesce(transfers_in_event, 0) - coalesce(transfers_out_event, 0) desc\n                 limit 3) s), '[]'::jsonb),\n           'most_transferred_out', coalesce((select jsonb_agg(x) from (\n                select jsonb_build_object('name', web_name, 'team', team, 'net_managers',\n                                          coalesce(transfers_in_event, 0) - coalesce(transfers_out_event, 0)) as x\n                  from pl\n                 order by coalesce(transfers_in_event, 0) - coalesce(transfers_out_event, 0) asc\n                 limit 3) s), '[]'::jsonb),\n           'flagged_players', coalesce((select jsonb_agg(x) from (\n                select jsonb_build_object('name', web_name, 'team', team, 'status', status,\n                                          'chance_next', chance_of_playing_next, 'news', news,\n                                          'ownership', selected_by_percent) as x\n                  from pl\n                 where status <> 'a'\n                 order by selected_by_percent desc nulls last\n                 limit 4) s), '[]'::jsonb),\n           'notable_price_moves', (select count(*) from pl\n                                    where abs(coalesce(price_change_event, 0)) >= (select price_move from cfg)),\n           'notable_ownership_moves', (select notable_ownership from dq),\n           'thresholds', (select jsonb_build_object('notable_price_move', price_move,\n                                                    'notable_ownership_move', ownership_move,\n                                                    'dq_mismatch_alert_pct', dq_alert_pct) from cfg),\n           'data_quality', jsonb_build_object(\n                'price_delta_comparable', (select comparable from dq),\n                'price_delta_mismatched', (select mismatched from dq),\n                'price_delta_mismatch_pct', (select case when comparable > 0\n                                                         then round(100.0 * mismatched / comparable, 1)\n                                                         else 0 end from dq),\n                'alert', (select case when comparable > 0\n                                      then (100.0 * mismatched / comparable) > (select dq_alert_pct from cfg)\n                                      else false end from dq),\n                'squad_size', (select squad_size from totals),\n                'players_with_event_row', (select with_event_row from totals),\n                'coverage_pct', (select case when squad_size > 0\n                                             then round(100.0 * with_event_row / squad_size, 1)\n                                             else 0 end from totals))\n       ) as metrics;",
+        "options": {
+          "queryReplacement": "={{ $json.params }}"
+        }
+      },
+      "id": "b04e285c-ab46-546d-b22f-3f75e5ef3570",
+      "name": "10 metrics",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.2,
+      "position": [
+        2420,
+        -240
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "fpl-postgres",
+          "name": "fpl postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Builds the chat completion request body from the metrics document.\n// The model receives numbers only: no names of private users exist in this pipeline,\n// and the instruction forbids inventing anything the document does not contain.\n\nconst SYSTEM_PROMPT = [\n  'You write a short weekly briefing for Fantasy Premier League managers.',\n  'You are given one JSON document of measured facts for a single gameweek.',\n  'Rules: use only numbers and names present in the JSON; never estimate, never round differently,',\n  'never add a player or a figure that is not there. If a list is empty, say there is nothing to report.',\n  'Write 90 to 150 words of plain Markdown with no heading, no emoji, and no marketing tone.',\n  'Mention the gameweek, the headline scoring number, the top performer, the biggest price move,',\n  'and the data-quality figure when price_delta_comparable is above zero.',\n].join(' ');\n\nfunction buildPrompt(args) {\n  const metrics = args.metrics || {};\n  const maxWords = args.maxWords || 180;\n  return {\n    model: args.model,\n    temperature: 0.2,\n    max_tokens: 400,\n    messages: [\n      { role: 'system', content: `${SYSTEM_PROMPT} Keep it under ${maxWords} words.` },\n      { role: 'user', content: JSON.stringify(metrics) },\n    ],\n  };\n}\n\nfunction parseCompletion(args) {\n  const item = args.item || {};\n  const choice = item.choices && item.choices[0];\n  const text = choice && choice.message && choice.message.content ? String(choice.message.content).trim() : '';\n  if (!text) {\n    return { ok: false, text: '', reason: 'model returned no content' };\n  }\n  return { ok: true, text, reason: 'model returned text' };\n}\n\nif (typeof module !== 'undefined' && module.exports) {\n  module.exports = { buildPrompt, parseCompletion, SYSTEM_PROMPT };\n}\n\nconst metrics = typeof $json.metrics === 'string' ? JSON.parse($json.metrics) : $json.metrics;\n\nconst setting = $env.AI_MODE || 'auto';\n\nconst mode = (setting === 'live') || (setting === 'auto' && !!$env.AI_API_KEY) ? 'live' : 'fallback';\n\nreturn [{ json: { metrics, mode, request_body: buildPrompt({ metrics, model: 'gpt-4o-mini', maxWords: 180 }) } }];"
+      },
+      "id": "3ccab21e-bf6b-50cf-9974-41a7723bee1b",
+      "name": "11 build prompt",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2640,
+        -240
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "d05dd579-1c9e-5c6c-a216-7583b2e6f00f",
+              "leftValue": "={{ $json.mode === 'live' }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "919fa739-bc25-5f45-bbb5-c1f7d25e969c",
+      "name": "12 model configured?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        2860,
+        -240
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ 'https://api.openai.com/v1/chat/completions' }}",
+        "authentication": "none",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.AI_API_KEY }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.request_body) }}",
+        "options": {
+          "timeout": 30000,
+          "response": {
+            "response": {
+              "responseFormat": "json"
+            }
+          }
+        }
+      },
+      "id": "b5ae5eda-eb52-59e9-9f06-36bf87259ab8",
+      "name": "13 llm call",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        3080,
+        -360
+      ],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 2000,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {},
+      "id": "910e412a-3484-5302-896f-35fbeb48b887",
+      "name": "14 no model",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        3080,
+        -120
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Turns the metrics document into the brief text.\n// Two producers, one validator: the model when it is configured and answered, the\n// template below otherwise. The template reads only fields that exist in\n// sql/40_metrics.sql, so a fallback brief is as traceable as a model-written one.\n\nfunction money(value) {\n  return value === null || value === undefined ? 'n/a' : `${Number(value).toFixed(1)}m`;\n}\n\nfunction signed(value) {\n  const n = Number(value);\n  return `${n > 0 ? '+' : ''}${n.toFixed(1)}`;\n}\n\nfunction count(value) {\n  return Number(value || 0).toLocaleString('en-GB');\n}\n\nfunction first(list, fallback) {\n  return Array.isArray(list) && list.length > 0 ? list[0] : fallback;\n}\n\nfunction listNames(list, mapper, limit) {\n  if (!Array.isArray(list) || list.length === 0) return 'none';\n  return list.slice(0, limit).map(mapper).join(', ');\n}\n\nfunction plural(value, singular, pluralForm) {\n  const n = Number(value || 0);\n  return `${count(n)} ${n === 1 ? singular : pluralForm || `${singular}s`}`;\n}\n\nfunction templateBrief(metrics) {\n  const gw = metrics.gameweek;\n  const top = first(metrics.top_scorers, null);\n  const riser = first(metrics.price_risers, null);\n  const faller = first(metrics.price_fallers, null);\n  const bought = first(metrics.most_transferred_in, null);\n  const sold = first(metrics.most_transferred_out, null);\n  const flagged = first(metrics.flagged_players, null);\n  const dq = metrics.data_quality || {};\n  const officialAverage = metrics.official_average_score;\n\n  const lines = [];\n  lines.push(`**${metrics.gameweek_name || `Gameweek ${gw}`}.** ` +\n    `${plural(metrics.squad_size, 'player')} are on the books, ${count(metrics.players_with_event_row)} of them ` +\n    `have a row for the week, and ${count(metrics.players_with_minutes)} played. ` +\n    `The week's ${count(metrics.points_total)} points work out at ${Number(metrics.points_average).toFixed(1)} per player who ` +\n    `played${officialAverage === null || officialAverage === undefined ? '' : `, against an official average entry score of ${officialAverage}`}.`);\n\n  if (top) {\n    lines.push(`**Top of the pile.** ${top.name} (${top.team}, ${top.position}) led the week with ` +\n      `${plural(top.points, 'point')} in ${count(top.minutes)} minutes at ${money(top.price)}. ` +\n      `Next: ${listNames(metrics.top_scorers.slice(1), (p) => `${p.name} ${p.points}`, 3)}.`);\n  } else {\n    lines.push('**Top of the pile.** No player has a points row for this gameweek.');\n  }\n\n  if (riser || faller) {\n    const riserText = riser ? `${riser.name} ${signed(riser.change)} to ${money(riser.price)}` : 'nobody rose';\n    const fallerText = faller ? `${faller.name} ${signed(faller.change)} to ${money(faller.price)}` : 'nobody fell';\n    lines.push(`**Prices.** ${plural(metrics.notable_price_moves, 'player')} moved by at least ` +\n      `${metrics.thresholds ? metrics.thresholds.notable_price_move : ''}m. Biggest riser: ${riserText}. ` +\n      `Biggest faller: ${fallerText}.`);\n  }\n\n  if (bought || sold) {\n    const boughtText = bought ? `${bought.name} (net ${count(bought.net_managers)})` : 'nobody';\n    const soldText = sold ? `${sold.name} (net ${count(sold.net_managers)})` : 'nobody';\n    lines.push(`**Managers.** Most bought: ${boughtText}. Most sold: ${soldText}.`);\n  }\n\n  if (flagged) {\n    const chance = flagged.chance_next === null || flagged.chance_next === undefined\n      ? flagged.status\n      : `${flagged.status}, ${flagged.chance_next}% chance next round`;\n    lines.push(`**Watch.** ${listNames(metrics.flagged_players, (p) => p.name, 3)} are flagged. ` +\n      `${flagged.name} is the most owned of them (${chance}).`);\n  }\n\n  if (dq.price_delta_comparable > 0) {\n    lines.push(`**Data note.** The API's published price change and the change between snapshots agree for ` +\n      `${count(dq.price_delta_comparable - dq.price_delta_mismatched)} of ${count(dq.price_delta_comparable)} ` +\n      `players (${(100 - dq.price_delta_mismatch_pct).toFixed(1)}%). The rest are flagged in marts.gw_delta, ` +\n      `because a snapshot taken after the price cycle has moved cannot reproduce the published change.`);\n  } else {\n    lines.push(`**Data note.** No earlier gameweek is staged, so the snapshot-to-snapshot price check has ` +\n      `nothing to compare and is reported as not applicable rather than as zero.`);\n  }\n\n  return lines.join('\\n\\n');\n}\n\n// A brief is rejected when it is empty, when a template placeholder leaked, or when it\n// is so long that it would be cut off in the delivery channel.\nfunction validateBrief(text, maxWords) {\n  const trimmed = (text || '').trim();\n  if (trimmed.length === 0) {\n    return { ok: false, reason: 'brief is empty' };\n  }\n  const bad = ['undefined', 'NaN', '[object Object]', '{{'].find((token) => trimmed.includes(token));\n  if (bad) {\n    return { ok: false, reason: `brief contains an unresolved value: ${bad}` };\n  }\n  const words = trimmed.split(/\\s+/).filter(Boolean).length;\n  if (words > maxWords * 2) {\n    return { ok: false, reason: `brief is ${words} words, over the ${maxWords * 2} word ceiling` };\n  }\n  return { ok: true, reason: `${words} words`, words };\n}\n\nfunction compose(args) {\n  const metrics = args.metrics || {};\n  const maxWords = args.maxWords || 180;\n  const item = args.item || null;\n\n  if (args.mode === 'live') {\n    const hasError = item && item.error;\n    const content = item && item.choices && item.choices[0] && item.choices[0].message\n      ? String(item.choices[0].message.content || '').trim()\n      : '';\n    if (!hasError && content) {\n      const check = validateBrief(content, maxWords);\n      if (check.ok) {\n        return {\n          body_md: content,\n          model_mode: 'live',\n          model_name: args.modelName || null,\n          word_count: check.words,\n          fallback_reason: null,\n        };\n      }\n      const fallbackBody = templateBrief(metrics);\n      return {\n        body_md: fallbackBody,\n        model_mode: 'fallback_after_model_error',\n        model_name: args.modelName || null,\n        word_count: validateBrief(fallbackBody, maxWords).words,\n        fallback_reason: `model text rejected: ${check.reason}`,\n      };\n    }\n    const reason = hasError\n      ? `model call failed: ${item.error.message || item.error.code || 'unknown error'}`\n      : 'model returned no usable content';\n    const body = templateBrief(metrics);\n    return {\n      body_md: body,\n      model_mode: 'fallback_after_model_error',\n      model_name: args.modelName || null,\n      word_count: validateBrief(body, maxWords).words,\n      fallback_reason: reason,\n    };\n  }\n\n  const body = templateBrief(metrics);\n  const check = validateBrief(body, maxWords);\n  return {\n    body_md: body,\n    model_mode: 'fallback',\n    model_name: null,\n    word_count: check.words,\n    fallback_reason: args.mode === 'fallback' ? 'model step disabled by configuration' : null,\n  };\n}\n\nif (typeof module !== 'undefined' && module.exports) {\n  module.exports = { compose, templateBrief, validateBrief, money, signed, count, plural };\n}\n\n// Slack incoming-webhook payload for the brief.\n// Slack rejects a section over 3000 characters, so long text is split on blank lines\n// rather than truncated: a cut-off number is worse than two messages.\n\nconst SLACK_SECTION_LIMIT = 2900;\n\nfunction splitForSlack(bodyMd) {\n  const paragraphs = String(bodyMd || '').split(/\\n{2,}/).map((p) => p.trim()).filter(Boolean);\n  const chunks = [];\n  let current = '';\n  for (const paragraph of paragraphs) {\n    const candidate = current ? `${current}\\n\\n${paragraph}` : paragraph;\n    if (candidate.length > SLACK_SECTION_LIMIT && current) {\n      chunks.push(current);\n      current = paragraph;\n    } else {\n      current = candidate;\n    }\n  }\n  if (current) chunks.push(current);\n  return chunks;\n}\n\nfunction slackPayload(args) {\n  const chunks = splitForSlack(args.bodyMd);\n  const header = args.header || 'FPL weekly brief';\n  const blocks = [{ type: 'header', text: { type: 'plain_text', text: header } }];\n  for (const chunk of chunks) {\n    blocks.push({ type: 'section', text: { type: 'mrkdwn', text: chunk } });\n  }\n  blocks.push({\n    type: 'context',\n    elements: [{\n      type: 'mrkdwn',\n      text: `source: ${args.source || 'fpl-weekly-brief'} \u00b7 mode: ${args.modelMode} \u00b7 gameweek ${args.gameweek}`,\n    }],\n  });\n  return { text: `${header} - ${args.gameweek}`, blocks };\n}\n\nif (typeof module !== 'undefined' && module.exports) {\n  module.exports = { slackPayload, splitForSlack, SLACK_SECTION_LIMIT };\n}\n\nconst picked = $('4 pick gameweek').first().json;\n\nconst metrics = typeof $('10 metrics').first().json.metrics === 'string'\n\n  ? JSON.parse($('10 metrics').first().json.metrics)\n\n  : $('10 metrics').first().json.metrics;\n\nconst prompt = $('11 build prompt').first().json;\n\nconst item = $json && $json.choices ? $json : ($json && $json.error ? $json : null);\n\nconst composed = compose({ metrics, mode: prompt.mode, modelName: 'gpt-4o-mini', item, maxWords: 180 });\n\nconst slack = slackPayload({ bodyMd: composed.body_md, header: 'FPL weekly brief ' + picked.gameweek_name,\n\n  source: 'fpl-weekly-brief', modelMode: composed.model_mode, gameweek: picked.gameweek });\n\nreturn [{ json: {\n\n  body_md: composed.body_md,\n\n  model_mode: composed.model_mode,\n\n  model_name: composed.model_name,\n\n  word_count: composed.word_count,\n\n  fallback_reason: composed.fallback_reason,\n\n  metrics,\n\n  slack_body: slack,\n\n  params: [ picked.season, picked.gameweek, composed.body_md, JSON.stringify(metrics), composed.model_mode, composed.model_name || null, $('6 land raw').first().json.snapshot_id ],\n\n} }];"
+      },
+      "id": "a1585712-4f9d-521d-8d66-5b9ce8540cb6",
+      "name": "16 compose brief",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3520,
+        -240
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "database",
+        "operation": "executeQuery",
+        "query": "-- Parameters, in order: season, gameweek, body_md, metrics (jsonb), model_mode,\n-- model_name, snapshot_id.\n--\n-- The header names the parameters without the $n prefix on purpose: the n8n Postgres\n-- node hands the query to pg-promise, which substitutes values into every $n it\n-- finds, comments included. A multi-line value sitting in a comment line ends the\n-- comment early and the rest of the value is parsed as SQL. See docs/adr/0007.\n-- Returns true only for the run that actually wrote the row. The delivery step is\n-- gated on that boolean, so an overlapping run cannot post a second message.\nselect marts.persist_brief($1::text, $2::int, $3::text, $4::jsonb, $5::text, $6::text, $7::bigint) as inserted;",
+        "options": {
+          "queryReplacement": "={{ $json.params }}"
+        }
+      },
+      "id": "47e451fd-d701-559f-8982-1e597fbec571",
+      "name": "17 persist brief",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.2,
+      "position": [
+        3740,
+        -240
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "fpl-postgres",
+          "name": "fpl postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "a0ccea62-dc8a-51d6-9fb2-8dc2c6de5576",
+              "leftValue": "={{ $json.inserted === true }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "bf544e46-ff54-5c86-8ab8-210978844a83",
+      "name": "18 first writer?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        3960,
+        -240
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "ebbd9f05-f7a2-5399-90f6-20800f04bd26",
+              "leftValue": "={{ ($env.DELIVERY_CHANNEL || 'slack') === 'slack' && !!$env.SLACK_WEBHOOK_URL }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "4897d711-b8b5-59b4-b44a-7effafabf53e",
+      "name": "19 slack configured?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        4180,
+        -300
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.SLACK_WEBHOOK_URL }}",
+        "authentication": "none",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($('16 compose brief').first().json.slack_body) }}",
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "id": "05dced70-6b8a-5746-bd34-a096f215c48a",
+      "name": "20 post to slack",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        4400,
+        -360
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {},
+      "id": "b288c7f0-1072-504e-91af-4397e6e912e9",
+      "name": "21 no delivery",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        4400,
+        -180
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const picked = $('4 pick gameweek').first().json;\n\nconst runId = $('0 run start').first().json.run_id;\n\nconst delivered = $('20 post to slack').isExecuted ? 'slack' : 'none';\n\nreturn [{ json: { params: [ 'fpl_api', 3, 900, runId, picked.gameweek, $('6 land raw').first().json.snapshot_id, picked.attempts ], delivered } }];"
+      },
+      "id": "08d4b168-730b-51c1-93c3-b333239d0198",
+      "name": "22 success params",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        4620,
+        -240
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "database",
+        "operation": "executeQuery",
+        "query": "-- Parameters, in order: service, threshold, cooldown_seconds, run_id, gameweek,\n-- snapshot_id, attempts.\n--\n-- The header names the parameters without the $n prefix on purpose: the n8n Postgres\n-- node hands the query to pg-promise, which substitutes values into every $n it\n-- finds, comments included. A multi-line value sitting in a comment line ends the\n-- comment early and the rest of the value is parsed as SQL. See docs/adr/0007.\n-- One statement: close the breaker and close the run. A data-modifying CTE keeps the\n-- two writes in the same transaction, so a run is never marked succeeded while the\n-- breaker still records the failure.\nwith breaker as (\n    select ops.cb_record($1::text, true, $2::int, $3::int) as state\n),\nfinished as (\n    update ops.run_log\n       set status      = 'succeeded',\n           gameweek    = coalesce($5::int, gameweek),\n           snapshot_id = $6::bigint,\n           attempts    = $7::int,\n           finished_at = now()\n     where run_id = $4::bigint\n    returning run_id\n)\nselect (select state from breaker) as breaker_state,\n       (select run_id from finished) as run_id;",
+        "options": {
+          "queryReplacement": "={{ $json.params }}"
+        }
+      },
+      "id": "5c0dd7fe-0c82-5a23-9b74-c12f1765b6a3",
+      "name": "23 record success",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.2,
+      "position": [
+        4840,
+        -240
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "fpl-postgres",
+          "name": "fpl postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const runId = $('0 run start').first().json.run_id;\n\nreturn [{ json: { params: [ runId, 'skipped', null, null, null, $json.reason || 'no reason recorded' ] } }];"
+      },
+      "id": "810f2020-2a0e-57df-a53e-77fef73eb449",
+      "name": "24 skip params",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1540,
+        60
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "database",
+        "operation": "executeQuery",
+        "query": "-- Parameters, in order: run_id, status, gameweek, snapshot_id, attempts, error_text.\n--\n-- The header names the parameters without the $n prefix on purpose: the n8n Postgres\n-- node hands the query to pg-promise, which substitutes values into every $n it\n-- finds, comments included. A multi-line value sitting in a comment line ends the\n-- comment early and the rest of the value is parsed as SQL. See docs/adr/0007.\nupdate ops.run_log\n   set status      = $2::text,\n       gameweek    = coalesce($3::int, gameweek),\n       snapshot_id = $4::bigint,\n       attempts    = $5::int,\n       error_text  = $6::text,\n       finished_at = now()\n where run_id = $1::bigint\nreturning run_id, status;",
+        "options": {
+          "queryReplacement": "={{ $json.params }}"
+        }
+      },
+      "id": "573c0c5b-05dc-5701-9f5d-dda7a5f15d4f",
+      "name": "25 record skip",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.2,
+      "position": [
+        1760,
+        60
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "fpl-postgres",
+          "name": "fpl postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const runId = $('0 run start').first().json.run_id;\n\nconst error = $json.error || {};\n\nconst message = [error.message || 'the FPL API call failed', 'node: 3 fetch', 'next: the breaker counts this attempt; the next scheduled run retries after the cooldown'].join(' | ');\n\nreturn [{ json: { message, params: [ 'fpl_api', 3, 900, runId, message, error.attempts || null ] } }];"
+      },
+      "id": "829329b9-63d6-5e75-9d45-be561a5d0598",
+      "name": "26 failure params",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1100,
+        160
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "database",
+        "operation": "executeQuery",
+        "query": "-- Parameters, in order: service, threshold, cooldown_seconds, run_id, error_text, attempts.\n--\n-- The header names the parameters without the $n prefix on purpose: the n8n Postgres\n-- node hands the query to pg-promise, which substitutes values into every $n it\n-- finds, comments included. A multi-line value sitting in a comment line ends the\n-- comment early and the rest of the value is parsed as SQL. See docs/adr/0007.\nwith breaker as (\n    select ops.cb_record($1::text, false, $2::int, $3::int) as state\n),\nfinished as (\n    update ops.run_log\n       set status      = 'failed',\n           attempts    = $6::int,\n           error_text  = $5::text,\n           finished_at = now()\n     where run_id = $4::bigint\n    returning run_id\n)\nselect (select state from breaker) as breaker_state,\n       (select run_id from finished) as run_id;",
+        "options": {
+          "queryReplacement": "={{ $json.params }}"
+        }
+      },
+      "id": "4241f91d-0b95-5bcf-8fd1-0ff0613a5a68",
+      "name": "27 record failure",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.2,
+      "position": [
+        1320,
+        160
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "fpl-postgres",
+          "name": "fpl postgres"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "poller": {
+      "main": [
+        [
+          {
+            "node": "0 run start",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "run now": {
+      "main": [
+        [
+          {
+            "node": "0 run start",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "0 run start": {
+      "main": [
+        [
+          {
+            "node": "1 state",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "1 state": {
+      "main": [
+        [
+          {
+            "node": "2 api usable?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "2 api usable?": {
+      "main": [
+        [
+          {
+            "node": "3 fetch",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "24 skip params",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "3 fetch": {
+      "main": [
+        [
+          {
+            "node": "4 pick gameweek",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "26 failure params",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "4 pick gameweek": {
+      "main": [
+        [
+          {
+            "node": "5 publish?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "5 publish?": {
+      "main": [
+        [
+          {
+            "node": "6 land raw",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "24 skip params",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "6 land raw": {
+      "main": [
+        [
+          {
+            "node": "6b live fetch",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "6b live fetch": {
+      "main": [
+        [
+          {
+            "node": "6c land live",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "26 failure params",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "6c land live": {
+      "main": [
+        [
+          {
+            "node": "7 stage params",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "7 stage params": {
+      "main": [
+        [
+          {
+            "node": "8 stage",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "8 stage": {
+      "main": [
+        [
+          {
+            "node": "8b live stage params",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "8b live stage params": {
+      "main": [
+        [
+          {
+            "node": "8c stage live",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "8c stage live": {
+      "main": [
+        [
+          {
+            "node": "9 metrics params",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "9 metrics params": {
+      "main": [
+        [
+          {
+            "node": "10 metrics",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "10 metrics": {
+      "main": [
+        [
+          {
+            "node": "11 build prompt",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "11 build prompt": {
+      "main": [
+        [
+          {
+            "node": "12 model configured?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "12 model configured?": {
+      "main": [
+        [
+          {
+            "node": "13 llm call",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "14 no model",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "13 llm call": {
+      "main": [
+        [
+          {
+            "node": "16 compose brief",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "14 no model": {
+      "main": [
+        [
+          {
+            "node": "16 compose brief",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "16 compose brief": {
+      "main": [
+        [
+          {
+            "node": "17 persist brief",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "17 persist brief": {
+      "main": [
+        [
+          {
+            "node": "18 first writer?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "18 first writer?": {
+      "main": [
+        [
+          {
+            "node": "19 slack configured?",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "24 skip params",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "19 slack configured?": {
+      "main": [
+        [
+          {
+            "node": "20 post to slack",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "21 no delivery",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "20 post to slack": {
+      "main": [
+        [
+          {
+            "node": "22 success params",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "21 no delivery": {
+      "main": [
+        [
+          {
+            "node": "22 success params",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "22 success params": {
+      "main": [
+        [
+          {
+            "node": "23 record success",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "saveExecutionProgress": true,
+    "saveManualExecutions": true
+  },
+  "staticData": null,
+  "pinData": {},
+  "meta": {
+    "generatedBy": "src/build_workflow.py",
+    "season": "2026/27",
+    "thresholds": {
+      "notable_price_move": 0.2,
+      "notable_ownership_move": 1.5,
+      "dq_mismatch_alert_pct": 5.0
+    },
+    "delivery": "slack"
+  },
+  "tags": []
+}
