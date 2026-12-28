@@ -46,6 +46,17 @@ deliberate guarantee (ADR 0006): a second Slack message for the same week is wor
 stale sentence, because it looks like a new result. Corrections are recorded, and the next
 run reports the corrected number.
 
+## The build-order hazard this exposed
+
+The SQL is copied into the workflow JSON when `src/build_workflow.py` runs, so a workflow
+built before an edit to `sql/` ships the old query. During this work that happened: the
+workflow imported at 07:24 embedded the pre-fix comparison, a live n8n execution ran it, and
+it recorded 691 false corrections before anyone looked. The fix is not a note in a README:
+`python3 src/build_workflow.py --check` compares the committed file against what the current
+sources produce and fails when they differ, and `tests/test_workflow_drift.py` runs it as
+part of `make test`. The 691 rows were deleted, since they describe a change that never
+happened.
+
 ## What this cost
 
 The first version compared `numeric(5,1)` against a raw `numeric` as text, so `11.7` and

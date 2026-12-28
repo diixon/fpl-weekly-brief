@@ -1,0 +1,21 @@
+{
+  "workflow_file": "workflows/fpl_weekly_brief.json",
+  "workflow_id_in_n8n": "7rSKYR4hO956suAB",
+  "execution_id": 19,
+  "n8n_version": "1.70.0",
+  "status": "success",
+  "started_at": "2026-12-28T05:25:05.667Z",
+  "stopped_at": "2026-12-28T05:25:15.595Z",
+  "duration_s": 9.9,
+  "nodes_in_workflow": 37,
+  "nodes_reported_success": 30,
+  "correction_nodes_seen": [
+    "8a corrections params",
+    "8a detect corrections",
+    "8d detect live corrections",
+    "8d live corrections params"
+  ],
+  "correction_rows_written": 0,
+  "note": "Gameweek 16 was re-run on an unchanged payload, so the correction passes ran and correctly wrote nothing. The brief for the week was rebuilt from the corrected snapshot.",
+  "source": "/tmp/exec5.log from `n8n execute --id 7rSKYR4hO956suAB`, kept in the repo as this record"
+}

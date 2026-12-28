@@ -266,15 +266,15 @@ def build(config: dict) -> dict:
         "const picked = $('4 pick gameweek').first().json;",
         "return [{ json: { params: [ $('6c land live').first().json.snapshot_id, picked.season, picked.gameweek ] } }];",
     ])
-    coder("8b live stage params", live_stage_body, [2090, -240])
+    coder("8b live stage params", live_stage_body, [2310, -240])
     live_corrections_body = "\n\n".join([
         "const picked = $('4 pick gameweek').first().json;",
         "const runId = $('0 run start').first().json.run_id;",
         "return [{ json: { params: [ $('6c land live').first().json.snapshot_id, picked.season, picked.gameweek, runId ] } }];",
     ])
-    coder("8d live corrections params", live_corrections_body, [2145, -240])
-    pg("8d detect live corrections", sql("23_corrections_event.sql"), "={{ $json.params }}", [2200, -240])
-    pg("8c stage live", sql("22_stage_live.sql"), "={{ $json.params }}", [2260, -240])
+    coder("8d live corrections params", live_corrections_body, [2035, -240])
+    pg("8d detect live corrections", sql("23_corrections_event.sql"), "={{ $json.params }}", [2090, -240])
+    pg("8c stage live", sql("22_stage_live.sql"), "={{ $json.params }}", [2420, -240])
 
     metrics_body = "\n\n".join([
         "const picked = $('4 pick gameweek').first().json;",
@@ -428,15 +428,18 @@ def build(config: dict) -> dict:
     b.connect("6 land raw", "6b live fetch")
     b.connect("6b live fetch", "6c land live", 0)
     b.connect("6b live fetch", "26 failure params", 1)
+    # The live half of the graph has two ordering constraints and they point the same way:
+    # the correction pass must read the staged row before the upsert replaces it, and the
+    # stage node takes its parameters from the node immediately before it. So corrections,
+    # then their detection, then the parameter builder, then the upsert.
     b.connect("6c land live", "8a corrections params")
-    b.connect("7 stage params", "8 stage")
     b.connect("8a corrections params", "8a detect corrections")
     b.connect("8a detect corrections", "7 stage params")
-    b.connect("8 stage", "8b live stage params")
-    b.connect("8b live stage params", "8c stage live")
-    b.connect("8b live stage params", "8d live corrections params")
+    b.connect("7 stage params", "8 stage")
+    b.connect("8 stage", "8d live corrections params")
     b.connect("8d live corrections params", "8d detect live corrections")
-    b.connect("8d detect live corrections", "8c stage live")
+    b.connect("8d detect live corrections", "8b live stage params")
+    b.connect("8b live stage params", "8c stage live")
     b.connect("8c stage live", "9 metrics params")
     b.connect("9 metrics params", "10 metrics")
     b.connect("10 metrics", "11 build prompt")
@@ -517,6 +520,23 @@ def main() -> int:
     config = load_config()
     workflow = build(config)
     out = ROOT / "workflows" / "fpl_weekly_brief.json"
+
+    if "--check" in sys.argv:
+        # The SQL is embedded in the workflow at generation time, so a workflow file built
+        # before an edit to sql/ ships the old query. That happened once: a stale copy still
+        # compared numeric(5,1) against a raw numeric and invented 691 corrections in a live
+        # execution. This check fails the build when the file on disk is not what the current
+        # sources produce.
+        expected = json.dumps(workflow, indent=2) + "\n"
+        actual = out.read_text(encoding="utf-8") if out.exists() else ""
+        if actual != expected:
+            print(f"{out.relative_to(ROOT)} is stale: it does not match the current sql/, "
+                  "workflow/nodes/ and config/. Run `python3 src/build_workflow.py`, then "
+                  "re-import the workflow into n8n.", file=sys.stderr)
+            return 1
+        print(f"{out.relative_to(ROOT)} matches the sources ({len(workflow['nodes'])} nodes)")
+        return 0
+
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(workflow, indent=2) + "\n", encoding="utf-8")
     (ROOT / "sql" / "00_seed.sql").write_text(seed_sql(config), encoding="utf-8")

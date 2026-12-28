@@ -118,9 +118,15 @@ two whole classes of invented content that are now rejected by tests:
 - a date ("the season started on 16th December"), when the metrics carry no dates at all.
 
 A third run passed both guards, wrote 245 words against a 90-150 word instruction, and still
-framed a price as a transfer fee. That is why the published brief stays on the deterministic
-fallback writer, and why `docs/evidence/ollama-run-log.md` says so plainly instead of
-presenting a 0.5B model as a working writer. The full request and answer of the last run are
+framed a price as a transfer fee.
+
+The published brief stays on the deterministic fallback writer, and the reason is concrete:
+the model invented a coverage figure and a date that the metrics do not contain. Those are not
+stylistic complaints, they are the two things a brief must never do, and the validator exists
+because of them. A model that writes well and states a number nobody measured is worse than a
+template that writes plainly and states only what the warehouse holds.
+`docs/evidence/ollama-run-log.md` says this plainly instead of presenting a 0.5B model as a
+working writer. The full request and answer of the last run are
 in `docs/evidence/ollama-run.json`.
 
 ## Dashboard

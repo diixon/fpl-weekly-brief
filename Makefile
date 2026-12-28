@@ -22,7 +22,8 @@ import: workflow ## import (or re-import) the workflow into the running n8n
 run: ## execute the workflow once inside the container
 	$(DC) exec -T n8n n8n execute --id $${WORKFLOW_ID:?set WORKFLOW_ID from the import output}
 
-test: ## run the unit tests (node snippets + python sql harness)
+test: ## run the unit tests (node snippets + python sql harness + workflow drift)
+	python3 src/build_workflow.py --check
 	node --test tests/*.test.mjs
 	python3 -m pytest tests -q
 

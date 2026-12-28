@@ -66,7 +66,7 @@ change and the snapshot-to-snapshot change side by side and marks where they dis
 | --- | --- |
 | FPL API calls (bootstrap + live) | **Live**, real payloads for gameweeks 15 and 16 |
 | Postgres landing, staging, metrics, persist | **Live**, PostgreSQL 16.2 |
-| n8n workflow execution | **Live**, n8n 1.70.0, execution recorded, status success, 26 nodes |
+| n8n workflow execution | **Live**, n8n 1.70.0. Execution 15 ran the 26-node workflow that produced gameweek 15; execution 19 ran the current 37-node workflow, all four correction nodes included, status success (`docs/evidence/execution-record-2.json`) |
 | Slack delivery | **Not exercised**: no webhook in the build environment |
 | Model call | **Not exercised**: no API key. Every brief published here came from the fallback writer (`model_mode = 'fallback'`) |
 | `docker compose up` | **Not exercised**: no Docker daemon. The workflow ran against a local PostgreSQL 16.2 cluster and an npm-installed n8n 1.70.0, with the same SQL, environment variables and credential shape the compose file describes |
@@ -188,9 +188,15 @@ two whole classes of invented content that are now rejected by tests:
 - a date ("the season started on 16th December"), when the metrics carry no dates at all.
 
 A third run passed both guards, wrote 245 words against a 90-150 word instruction, and still
-framed a price as a transfer fee. That is why the published brief stays on the deterministic
-fallback writer, and why `docs/evidence/ollama-run-log.md` says so plainly instead of
-presenting a 0.5B model as a working writer. The full request and answer of the last run are
+framed a price as a transfer fee.
+
+The published brief stays on the deterministic fallback writer, and the reason is concrete:
+the model invented a coverage figure and a date that the metrics do not contain. Those are not
+stylistic complaints, they are the two things a brief must never do, and the validator exists
+because of them. A model that writes well and states a number nobody measured is worse than a
+template that writes plainly and states only what the warehouse holds.
+`docs/evidence/ollama-run-log.md` says this plainly instead of presenting a 0.5B model as a
+working writer. The full request and answer of the last run are
 in `docs/evidence/ollama-run.json`.
 
 ## Dashboard
@@ -260,7 +266,7 @@ what is missing; the next pass starts with the worst of them.
 | Data: reconciliation between layers | met | `ops.correction` records every changed value before the upsert, and `python3 scripts/run_local.py verify` compares staged counts against the payloads they came from (4 invariants, 0 failures) |
 | Data: invariants tested | met | `tests/test_sql.py` races ten writers at the breaker and at the brief insert; `tests/test_corrections.py` proves an unchanged payload writes nothing |
 | Tests: what they prove | met | 20 node tests over the snippets (pick, gate, compose, validate, split), 14 pytest over SQL contracts, corrections and backtest leakage |
-| Tests: what is not covered | partial | the regenerated 37-node workflow has not been re-imported and re-executed in n8n since the correction nodes were added, so those two nodes are proven by `run_local` (same SQL) and by the node tests, not by a live n8n execution. The Ollama branch is exercised through `scripts/run_ollama_brief.py`, not through the n8n HTTP node |
+| Tests: what is not covered | partial | the model branch is exercised through `scripts/run_ollama_brief.py`, not through the n8n HTTP node, and Slack delivery has never been sent. Everything else, including the four correction nodes, has now run in n8n itself (execution 19) |
 | Documentation: ADRs for real decisions | met | ten, `docs/adr/0001`-`0010`, each with the alternatives that were rejected |
 | Documentation: honest limitations | met | the limitations section names the short backtest window, the price/ownership leakage in the features, the 0.5B model, and the n8n gap above |
 | Writing: generated, not typed | met | README numbers come from `analysis/results.json` and the warehouse through `scripts/render_readme.py`; `analysis/report.md` is generated from the same JSON |
