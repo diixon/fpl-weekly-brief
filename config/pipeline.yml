@@ -1,0 +1,45 @@
+# Single source of configuration for the pipeline.
+# Values here are read by src/build_workflow.py (to generate the workflow) and by
+# scripts/run_local.py (the SQL-only harness). Secrets never live in this file.
+season: "2026/27"
+
+fpl:
+  base_url: "https://fantasy.premierleague.com/api"
+  # Budget for one HTTP attempt. The FPL API regularly takes 3-8 s on a cold cache.
+  timeout_ms: 15000
+  retry:
+    max_attempts: 4
+    base_delay_ms: 500
+    cap_delay_ms: 8000
+
+circuit_breaker:
+  service: "fpl_api"
+  failure_threshold: 3        # consecutive failures that open the breaker
+  cooldown_seconds: 900       # time before a half-open probe is allowed
+
+brief:
+  # The brief is produced for the newest finished gameweek that has no brief yet.
+  # The schedule is a poller; this rule, not the clock, decides what gets reported.
+  max_lookback_gameweeks: 3
+  max_words: 180
+
+model:
+  # mode: live  -> call the model endpoint
+  # mode: fallback -> deterministic template writer (no key, no network, no cost)
+  # mode: auto  -> live only if AI_API_KEY is set, otherwise fallback
+  mode: "auto"
+  base_url: "https://api.openai.com/v1/chat/completions"
+  name: "gpt-4o-mini"
+  timeout_ms: 30000
+  max_attempts: 2
+
+delivery:
+  # file | slack. File delivery always happens (it is the audit copy).
+  channel: "slack"
+  reports_dir: "/files/reports"
+
+thresholds:
+  # Reported in the brief only when crossed; no threshold is written inline in SQL.
+  notable_price_move: 0.2        # in 0.1m units, i.e. 0.2 == 0.2m
+  notable_ownership_move: 1.5    # percentage points
+  dq_mismatch_alert_pct: 5.0     # share of players whose price deltas disagree
