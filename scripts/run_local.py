@@ -16,6 +16,7 @@ one place cannot silently diverge from the other.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -190,6 +191,11 @@ def cmd_run(conn, force_gameweek: int | None = None) -> None:
     landed = timed(conn, "land_raw", sql("10_land_raw.sql"),
                    ("bootstrap-static", season, gameweek, json.dumps(fetched["payload"]),
                     fetched["fetched_at"], fetched["http_status"], fetched["attempts"]), timings)[0]
+    # Corrections are detected before staging overwrites the row: the pass compares this
+    # snapshot with what was staged for the gameweek last time. A first run has nothing to
+    # compare, so it writes nothing and ops.correction stays empty until a value moves.
+    timed(conn, "corrections_player", sql("21_corrections_player.sql"),
+          (landed["snapshot_id"], season, gameweek, run_id), timings)
     timed(conn, "stage", sql("20_stage.sql"), (landed["snapshot_id"], season, gameweek), timings)
 
     # The week's minutes and points come from the live endpoint: bootstrap-static only
@@ -208,8 +214,10 @@ def cmd_run(conn, force_gameweek: int | None = None) -> None:
     live_landed = timed(conn, "land_raw_live", sql("10_land_raw.sql"),
                         ("event-live", season, gameweek, json.dumps(live["payload"]),
                          live["fetched_at"], live["http_status"], live["attempts"]), timings)[0]
+    timed(conn, "corrections_event", sql("23_corrections_event.sql"),
+          (live_landed["snapshot_id"], season, gameweek, run_id), timings)
     timed(conn, "stage_live", sql("22_stage_live.sql"), (live_landed["snapshot_id"], season, gameweek), timings)
-    metrics_row = timed(conn, "metrics", sql("40_metrics.sql"), (season, gameweek), timings)[0]
+    metrics_row = timed(conn, "metrics", sql("40_metrics.sql"), (season, gameweek, run_id), timings)[0]
     metrics = metrics_row["metrics"]
 
     mode = model_mode()
@@ -256,9 +264,13 @@ def cmd_run(conn, force_gameweek: int | None = None) -> None:
 def cmd_verify(conn) -> None:
     season = CONFIG["season"]
     latest = query(conn, "select max(gameweek) as gw from stg.event where season = $1", (season,))[0]["gw"]
+    # Scoped to the gameweek being verified: a backfill of earlier weeks adds newer
+    # snapshot rows for those weeks, and the newest row overall would then belong to the
+    # wrong week and report a mismatch that is not there.
     snapshots = query(conn,
-                      "select endpoint, max(snapshot_id) as id from raw.api_snapshot where season = $1 group by endpoint",
-                      (season,))
+                      "select endpoint, max(snapshot_id) as id from raw.api_snapshot"
+                      " where season = $1 and gameweek = $2 group by endpoint",
+                      (season, latest))
     by_endpoint = {row["endpoint"]: row["id"] for row in snapshots}
     rows = query(conn, sql("80_verify.sql"),
                  (season, latest, by_endpoint.get("bootstrap-static"), by_endpoint.get("event-live")))
@@ -268,11 +280,41 @@ def cmd_verify(conn) -> None:
         raise SystemExit(1)
 
 
+# raw.api_snapshot, ops.run_log, ops.api_circuit and ops.delivery_log are left out on
+# purpose: a second run is meant to add a snapshot, a run row and a delivery attempt.
+# Everything listed here is derived from the payload and must come out identical.
+CHECKSUM_TABLES = (
+    "stg.team", "stg.position", "stg.event", "stg.player", "stg.player_event",
+    "marts.weekly_brief", "ops.correction",
+)
+
+
+def cmd_checksum(conn) -> None:
+    """Hash every row of the business tables, so two runs can be compared exactly.
+
+    This is what the idempotency test uses: run the same gameweek twice, hash the
+    warehouse after each, and require the hashes to match. A row count alone would miss
+    a value that was updated in place, so each table's rows are ordered and hashed whole.
+    """
+    digests: dict[str, str] = {}
+    for table in CHECKSUM_TABLES:
+        rows = query(conn,
+                     f"select md5(coalesce(string_agg(to_jsonb(t)::text, '|' order by to_jsonb(t)::text), '')) as h "
+                     f"from {table} t")
+        digests[table] = rows[0]["h"]
+        conn.commit()
+    combined = hashlib.sha256(json.dumps(digests, sort_keys=True).encode()).hexdigest()
+    print(json.dumps({"tables": digests, "combined": combined}, indent=2, sort_keys=True))
+
+
 def cmd_export(conn) -> None:
     season = CONFIG["season"]
-    rows = query(conn, sql("70_export.sql"), (season, os.environ.get("GW", "")))
+    requested = os.environ.get("GW") or None
+    rows = query(conn, sql("70_export.sql"), (season, int(requested) if requested else None))
     if not rows:
-        raise SystemExit(f"no brief found for season {season}; run `run` first")
+        raise SystemExit(f"no brief found for season {season}"
+                         + (f" and gameweek {requested}" if requested else "")
+                         + "; run `python3 scripts/run_local.py run` first, then export")
     row = rows[0]
     out = ROOT / "reports" / f"{season.replace('/', '-')}-gw{row['gameweek']}.md"
     out.parent.mkdir(exist_ok=True)
@@ -284,8 +326,10 @@ def cmd_bench(conn, iterations: int) -> None:
     season = CONFIG["season"]
     latest = query(conn, "select max(gameweek) as gw from stg.event where season = $1", (season,))[0]["gw"]
     statements = {
-        "metrics": (sql("40_metrics.sql"), (season, latest)),
+        "metrics": (sql("40_metrics.sql"), (season, latest, None)),
         "state": (sql("15_state.sql"), (CONFIG["circuit_breaker"]["service"], season)),
+        "corrections_player": (sql("21_corrections_player.sql"),
+                               (None, season, latest, None)),
         "land_raw": (sql("10_land_raw.sql"), ("bootstrap-static", season, latest,
                                               json.dumps({"probe": True}), "2026-01-01T00:00:00Z", 200, 1)),
     }
@@ -295,7 +339,10 @@ def cmd_bench(conn, iterations: int) -> None:
         for _ in range(iterations):
             started = time.perf_counter()
             query(conn, statement, params)
-            conn.commit()
+            # Rolled back, not committed: the land_raw probe used to commit a {"probe": true}
+            # snapshot into raw.api_snapshot, and verification then compared the warehouse
+            # against that row. A benchmark measures the statement; it must not keep its work.
+            conn.rollback()
             samples.append((time.perf_counter() - started) * 1000)
         samples.sort()
         results[label] = {
@@ -322,7 +369,7 @@ def percentile(sorted_samples: list[float], pct: float) -> float:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("command", choices=["init", "run", "verify", "export", "bench"])
+    parser.add_argument("command", choices=["init", "run", "verify", "export", "bench", "checksum"])
     parser.add_argument("--iterations", type=int, default=30)
     parser.add_argument("--gameweek", type=int, default=None,
                         help="backfill a specific gameweek instead of the newest unpublished one")
@@ -340,6 +387,8 @@ def main() -> int:
             cmd_export(conn)
         elif args.command == "bench":
             cmd_bench(conn, args.iterations)
+        elif args.command == "checksum":
+            cmd_checksum(conn)
     finally:
         conn.close()
     return 0

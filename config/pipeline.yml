@@ -7,6 +7,8 @@ fpl:
   base_url: "https://fantasy.premierleague.com/api"
   # Budget for one HTTP attempt. The FPL API regularly takes 3-8 s on a cold cache.
   timeout_ms: 15000
+  # The API answers an empty user agent with a 403 on some networks.
+  user_agent: "fpl-weekly-brief/1.0 (+https://github.com/diixon)"
   retry:
     max_attempts: 4
     base_delay_ms: 500
@@ -32,6 +34,12 @@ model:
   name: "gpt-4o-mini"
   timeout_ms: 30000
   max_attempts: 2
+  # The same request shape works against a local Ollama server, which is what
+  # scripts/run_ollama_brief.py uses to exercise the live branch without a key.
+  ollama:
+    base_url: "http://127.0.0.1:11434/v1"
+    model: "qwen2.5:0.5b"
+    timeout_s: 120
 
 delivery:
   # file | slack. File delivery always happens (it is the audit copy).
@@ -43,3 +51,10 @@ thresholds:
   notable_price_move: 0.2        # in 0.1m units, i.e. 0.2 == 0.2m
   notable_ownership_move: 1.5    # percentage points
   dq_mismatch_alert_pct: 5.0     # share of players whose price deltas disagree
+
+analysis:
+  # Ridge penalty for analysis/backtest.py. Small: the feature set is six columns, and a
+  # large penalty would just reproduce the baseline and hide a real difference.
+  ridge_alpha: 1.0
+  # Where analysis/app.py (Streamlit) reads from. The app never writes.
+  streamlit_port: 8501
