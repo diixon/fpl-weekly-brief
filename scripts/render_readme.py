@@ -140,9 +140,17 @@ streamlit run analysis/app.py
 ```
 
 It shows the week's headline counts, top scorers, points against minutes, a player's season
-line, the correction log and the backtest summary. `docs/evidence/streamlit-app.png` is a
-screenshot of it running against this warehouse at gameweek 16: 686 players with a row, 310
-of them playing, 921 points, which are the same numbers the brief reports.
+line, the correction log and the backtest summary.
+
+![The dashboard at gameweek 16](docs/evidence/streamlit-app.png)
+
+That screenshot is the app running against this warehouse at gameweek 16: 686 players with a
+row, 310 of them playing, 921 points, the same numbers the brief reports.
+
+And this is the brief the pipeline wrote for the same week, rendered from
+`marts.weekly_brief`:
+
+![The gameweek 16 brief](docs/evidence/weekly-brief-gw16.png)
 {END}"""
 
     readme = (ROOT / "README.md").read_text(encoding="utf-8")

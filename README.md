@@ -166,9 +166,9 @@ rolling origin: for each gameweek N, train on rows before N, predict N, score it
 | share of the real top 20 also in the predicted top 20 | 0.2179 | 0.1286 |
 
 14 folds over gameweeks 3-16. The model beats
-the baseline on 10 of 14 folds, an MAE improvement of
-1.59%. One fold fits in 3.6 ms at the median and
-4.1 ms at p95.
+the baseline on 11 of 14 folds, an MAE improvement of
+1.58%. One fold fits in 3.5 ms at the median and
+4.5 ms at p95.
 
 That improvement is small and the README should say so plainly. The target is a low-scoring,
 high-variance integer, the baseline is the player's own expanding average, and the features
@@ -210,9 +210,17 @@ streamlit run analysis/app.py
 ```
 
 It shows the week's headline counts, top scorers, points against minutes, a player's season
-line, the correction log and the backtest summary. `docs/evidence/streamlit-app.png` is a
-screenshot of it running against this warehouse at gameweek 16: 686 players with a row, 310
-of them playing, 921 points, which are the same numbers the brief reports.
+line, the correction log and the backtest summary.
+
+![The dashboard at gameweek 16](docs/evidence/streamlit-app.png)
+
+That screenshot is the app running against this warehouse at gameweek 16: 686 players with a
+row, 310 of them playing, 921 points, the same numbers the brief reports.
+
+And this is the brief the pipeline wrote for the same week, rendered from
+`marts.weekly_brief`:
+
+![The gameweek 16 brief](docs/evidence/weekly-brief-gw16.png)
 <!-- generated:analysis:end -->
 
 ## Design decisions and trade-offs
