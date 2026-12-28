@@ -78,6 +78,20 @@ function templateBrief(metrics) {
       `${flagged.name} is the most owned of them (${chance}).`);
   }
 
+  const corr = metrics.corrections || {};
+  if (Number(corr.total || 0) > 0) {
+    const fields = Object.entries(corr.by_field || {})
+      .map(([field, n]) => `${field} (${count(n)})`)
+      .join(', ');
+    lines.push(`**Corrections.** The API changed ${plural(corr.total, 'value')} on ` +
+      `${plural(corr.players, 'player')} after this gameweek was first recorded: ${fields || 'fields not broken out'}. ` +
+      `Each change is kept in ops.correction with its old and new value, so a later run reports the ` +
+      `corrected number instead of the one this gameweek first carried.`);
+  } else if (corr.total !== undefined && corr.total !== null) {
+    lines.push(`**Corrections.** Nothing moved: this snapshot agrees with the previous one for gameweek ${gw} ` +
+      `on every field the correction pass checks.`);
+  }
+
   if (dq.price_delta_comparable > 0) {
     lines.push(`**Data note.** The API's published price change and the change between snapshots agree for ` +
       `${count(dq.price_delta_comparable - dq.price_delta_mismatched)} of ${count(dq.price_delta_comparable)} ` +
@@ -91,9 +105,35 @@ function templateBrief(metrics) {
   return lines.join('\n\n');
 }
 
-// A brief is rejected when it is empty, when a template placeholder leaked, or when it
-// is so long that it would be cut off in the delivery channel.
-function validateBrief(text, maxWords) {
+// Every number a brief states has to exist in the metrics document. A small local model
+// wrote "a coverage percentage of 99.3%" for a gameweek whose data-quality block had no
+// such figure; the text read fluently and was wrong. Checking the figures is cheap and it
+// is the difference between a brief a reader can trust and one they have to re-derive.
+function metricNumbers(value, into) {
+  if (value === null || value === undefined) return into;
+  if (typeof value === 'number') { into.add(Number(value.toFixed(2))); return into; }
+  if (typeof value === 'string') {
+    for (const token of value.match(/\d+(?:\.\d+)?/g) || []) into.add(Number(Number(token).toFixed(2)));
+    return into;
+  }
+  if (Array.isArray(value)) { value.forEach((item) => metricNumbers(item, into)); return into; }
+  if (typeof value === 'object') { Object.values(value).forEach((item) => metricNumbers(item, into)); }
+  return into;
+}
+
+function unsupportedFigures(text, metrics) {
+  const known = metricNumbers(metrics, new Set());
+  const unknown = [];
+  for (const token of text.match(/\d+(?:\.\d+)?/g) || []) {
+    const value = Number(Number(token).toFixed(2));
+    if (!known.has(value)) unknown.push(token);
+  }
+  return unknown;
+}
+
+// A brief is rejected when it is empty, when a template placeholder leaked, when it states
+// a figure the metrics do not contain, or when it is so long it would be cut off.
+function validateBrief(text, maxWords, metrics) {
   const trimmed = (text || '').trim();
   if (trimmed.length === 0) {
     return { ok: false, reason: 'brief is empty' };
@@ -102,6 +142,20 @@ function validateBrief(text, maxWords) {
   if (bad) {
     return { ok: false, reason: `brief contains an unresolved value: ${bad}` };
   }
+  if (metrics) {
+    // The metrics document carries no dates at all, so any month name is written, not read.
+    // A second qwen2.5:0.5b answer claimed the season "started on 16th December and ended on
+    // 19th December"; every number in it was real, the sentence was still invented.
+    const month = trimmed.match(/\b(January|February|March|April|May|June|July|August|September|October|November|December)\b/);
+    if (month) {
+      return { ok: false, reason: `brief names a month (${month[1]}), and the metrics contain no dates` };
+    }
+    const unknown = unsupportedFigures(trimmed, metrics);
+    if (unknown.length > 0) {
+      return { ok: false, reason: `brief states a figure the metrics do not contain: ${unknown.slice(0, 3).join(', ')}` };
+    }
+  }
+
   const words = trimmed.split(/\s+/).filter(Boolean).length;
   if (words > maxWords * 2) {
     return { ok: false, reason: `brief is ${words} words, over the ${maxWords * 2} word ceiling` };
@@ -120,7 +174,7 @@ function compose(args) {
       ? String(item.choices[0].message.content || '').trim()
       : '';
     if (!hasError && content) {
-      const check = validateBrief(content, maxWords);
+      const check = validateBrief(content, maxWords, metrics);
       if (check.ok) {
         return {
           body_md: content,

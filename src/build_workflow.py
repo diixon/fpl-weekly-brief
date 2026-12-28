@@ -249,19 +249,37 @@ def build(config: dict) -> dict:
         "const picked = $('4 pick gameweek').first().json;",
         "return [{ json: { params: [ $('6 land raw').first().json.snapshot_id, picked.season, picked.gameweek ] } }];",
     ])
-    coder("7 stage params", stage_body, [1870, -240])
-    pg("8 stage", sql("20_stage.sql"), "={{ $json.params }}", [1980, -240])
+    coder("7 stage params", stage_body, [1980, -240])
+    pg("8 stage", sql("20_stage.sql"), "={{ $json.params }}", [2035, -240])
+
+    # The correction passes run before their staging step: afterwards the old value has
+    # been overwritten and there is nothing left to compare against.
+    corrections_body = "\n\n".join([
+        "const picked = $('4 pick gameweek').first().json;",
+        "const runId = $('0 run start').first().json.run_id;",
+        "return [{ json: { params: [ $('6 land raw').first().json.snapshot_id, picked.season, picked.gameweek, runId ] } }];",
+    ])
+    coder("8a corrections params", corrections_body, [1870, -240])
+    pg("8a detect corrections", sql("21_corrections_player.sql"), "={{ $json.params }}", [1925, -240])
 
     live_stage_body = "\n\n".join([
         "const picked = $('4 pick gameweek').first().json;",
         "return [{ json: { params: [ $('6c land live').first().json.snapshot_id, picked.season, picked.gameweek ] } }];",
     ])
     coder("8b live stage params", live_stage_body, [2090, -240])
-    pg("8c stage live", sql("22_stage_live.sql"), "={{ $json.params }}", [2200, -240])
+    live_corrections_body = "\n\n".join([
+        "const picked = $('4 pick gameweek').first().json;",
+        "const runId = $('0 run start').first().json.run_id;",
+        "return [{ json: { params: [ $('6c land live').first().json.snapshot_id, picked.season, picked.gameweek, runId ] } }];",
+    ])
+    coder("8d live corrections params", live_corrections_body, [2145, -240])
+    pg("8d detect live corrections", sql("23_corrections_event.sql"), "={{ $json.params }}", [2200, -240])
+    pg("8c stage live", sql("22_stage_live.sql"), "={{ $json.params }}", [2260, -240])
 
     metrics_body = "\n\n".join([
         "const picked = $('4 pick gameweek').first().json;",
-        "return [{ json: { params: [ picked.season, picked.gameweek ] } }];",
+        "const runId = $('0 run start').first().json.run_id;",
+        "return [{ json: { params: [ picked.season, picked.gameweek, runId ] } }];",
     ])
     coder("9 metrics params", metrics_body, [2310, -240])
     pg("10 metrics", sql("40_metrics.sql"), "={{ $json.params }}", [2420, -240])
@@ -410,10 +428,15 @@ def build(config: dict) -> dict:
     b.connect("6 land raw", "6b live fetch")
     b.connect("6b live fetch", "6c land live", 0)
     b.connect("6b live fetch", "26 failure params", 1)
-    b.connect("6c land live", "7 stage params")
+    b.connect("6c land live", "8a corrections params")
     b.connect("7 stage params", "8 stage")
+    b.connect("8a corrections params", "8a detect corrections")
+    b.connect("8a detect corrections", "7 stage params")
     b.connect("8 stage", "8b live stage params")
     b.connect("8b live stage params", "8c stage live")
+    b.connect("8b live stage params", "8d live corrections params")
+    b.connect("8d live corrections params", "8d detect live corrections")
+    b.connect("8d detect live corrections", "8c stage live")
     b.connect("8c stage live", "9 metrics params")
     b.connect("9 metrics params", "10 metrics")
     b.connect("10 metrics", "11 build prompt")

@@ -1,4 +1,4 @@
--- Parameters, in order: season, gameweek.
+-- Parameters, in order: season, gameweek, run_id.
 --
 -- The header names the parameters without the $n prefix on purpose: the n8n Postgres
 -- node hands the query to pg-promise, which substitutes values into every $n it
@@ -104,6 +104,15 @@ select jsonb_build_object(
            'thresholds', (select jsonb_build_object('notable_price_move', price_move,
                                                     'notable_ownership_move', ownership_move,
                                                     'dq_mismatch_alert_pct', dq_alert_pct) from cfg),
+           'corrections', jsonb_build_object(
+                'total', (select count(*) from ops.correction c
+                           where c.season = $1::text and c.gameweek = $2::int and c.run_id = $3::bigint),
+                'by_field', coalesce((select jsonb_object_agg(field, n) from (
+                     select c.field, count(*) as n from ops.correction c
+                      where c.season = $1::text and c.gameweek = $2::int and c.run_id = $3::bigint
+                      group by c.field order by n desc) s), '{}'::jsonb),
+                'players', (select count(distinct c.player_id) from ops.correction c
+                             where c.season = $1::text and c.gameweek = $2::int and c.run_id = $3::bigint)),
            'data_quality', jsonb_build_object(
                 'price_delta_comparable', (select comparable from dq),
                 'price_delta_mismatched', (select mismatched from dq),

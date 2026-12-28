@@ -142,6 +142,28 @@ create table if not exists marts.weekly_brief (
     constraint brief_mode_known check (model_mode in ('live', 'fallback', 'fallback_after_model_error'))
 );
 
+-- FPL revises points and bonus after a gameweek is "finished", so a row can change after it
+-- has landed. Every run compares what it just received against what is already staged and
+-- records the difference here before the upsert overwrites it. Without this the warehouse
+-- would quietly show the latest value with no trace that it ever said something else.
+create table if not exists ops.correction (
+    correction_id bigint generated always as identity primary key,
+    season        text not null,
+    gameweek      integer not null,
+    player_id     integer not null,
+    source        text not null,
+    field         text not null,
+    old_value     text,
+    new_value     text,
+    run_id        bigint,
+    snapshot_id   bigint references raw.api_snapshot (snapshot_id),
+    detected_at   timestamptz not null default now(),
+    constraint correction_source_known check (source in ('bootstrap', 'live')),
+    constraint correction_changed check (old_value is distinct from new_value)
+);
+
+create index if not exists idx_correction_gw on ops.correction (season, gameweek, detected_at);
+
 create table if not exists ops.run_log (
     run_id      bigint generated always as identity primary key,
     workflow    text not null,
@@ -156,6 +178,12 @@ create table if not exists ops.run_log (
     error_text  text,
     constraint run_status_known check (status in ('started', 'succeeded', 'skipped', 'failed'))
 );
+
+-- ops.correction is created above ops.run_log, so its run_id foreign key is added here
+-- rather than inline, where the referenced table does not exist yet.
+alter table ops.correction drop constraint if exists correction_run_fk;
+alter table ops.correction add constraint correction_run_fk
+    foreign key (run_id) references ops.run_log (run_id);
 
 create table if not exists ops.api_circuit (
     service               text primary key,
