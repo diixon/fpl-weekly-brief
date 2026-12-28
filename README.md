@@ -121,6 +121,94 @@ The metrics query reads 691 rows from a view over 691 + 686 staged rows. It is n
 bottleneck and carries no index beyond the primary keys; at one gameweek that is the right
 trade.
 
+<!-- generated:analysis:start -->
+## Corrections: what happens when the API revises a week
+
+FPL revises a gameweek after it is marked finished. Every run compares the payload it just
+landed against the rows already staged for that gameweek and records the difference in
+`ops.correction` before the upsert overwrites it: old value, new value, field, player, run,
+snapshot. The brief reports how many values moved and on how many players, and says so when
+nothing moved. The reasoning is in `docs/adr/0009-corrections.md`.
+
+The table currently holds 0 correction rows for 2026/27. That number
+is expected to be small: the season is only 16 gameweeks old here, and the
+pass has been re-run on identical payloads, which correctly records nothing.
+
+## Idempotency: running the same week twice
+
+`python3 scripts/run_local.py checksum` hashes every business table row by row. Running the
+same gameweek twice produces the same hash:
+
+```
+python3 scripts/run_local.py run --gameweek 16   # first pass
+python3 scripts/run_local.py checksum
+python3 scripts/run_local.py run --gameweek 16   # second pass, same payload
+python3 scripts/run_local.py checksum            # identical combined hash
+```
+
+`raw.api_snapshot`, `ops.run_log`, `ops.api_circuit` and `ops.delivery_log` are excluded from
+the hash on purpose: a second run is meant to add a snapshot and a run row. Everything that
+is derived from the payload has to come out identical, and `marts.weekly_brief` does, because
+the brief insert is guarded by ADR 0006 and returns false for the second run.
+
+## Analysis layer and backtest
+
+`analysis/backfill_events.py` stages every finished gameweek through the same two SQL files
+the pipeline uses, so the analysis reads rows that arrived the production way. Here that is
+16 gameweeks and 10,636 player-week rows.
+
+`analysis/backtest.py` fits a ridge regression on six features and evaluates it with a
+rolling origin: for each gameweek N, train on rows before N, predict N, score it.
+
+| measure | model | baseline (player's own mean) |
+| --- | --- | --- |
+| mean absolute error, points | 1.2 | 1.2193 |
+| share of the real top 20 also in the predicted top 20 | 0.2179 | 0.1286 |
+
+14 folds over gameweeks 3-16. The model beats
+the baseline on 10 of 14 folds, an MAE improvement of
+1.59%. One fold fits in 3.6 ms at the median and
+4.1 ms at p95.
+
+That improvement is small and the README should say so plainly. The target is a low-scoring,
+high-variance integer, the baseline is the player's own expanding average, and the features
+carry no fixture difficulty or team strength. What the layer establishes is that the
+evaluation is honest, not that the model is good. Full per-fold numbers are in
+`analysis/report.md`; the leakage rules are in `docs/adr/0010-analysis-layer.md` and are
+tested in `tests/test_backtest.py`.
+
+## The model branch, exercised
+
+The live branch has been run against a real local model: Ollama 0.40.26 with
+`qwen2.5:0.5b`, through `scripts/run_ollama_brief.py`, which uses the same prompt builder and
+the same validator as the workflow. Three runs, three different answers, and the runs found
+two whole classes of invented content that are now rejected by tests:
+
+- a figure the metrics do not contain ("a coverage percentage of 99.3%");
+- a date ("the season started on 16th December"), when the metrics carry no dates at all.
+
+A third run passed both guards, wrote 245 words against a 90-150 word instruction, and still
+framed a price as a transfer fee. That is why the published brief stays on the deterministic
+fallback writer, and why `docs/evidence/ollama-run-log.md` says so plainly instead of
+presenting a 0.5B model as a working writer. The full request and answer of the last run are
+in `docs/evidence/ollama-run.json`.
+
+## Dashboard
+
+`analysis/app.py` is a Streamlit page over the same tables, read-only by connection setting
+(`default_transaction_read_only=on`), not by convention:
+
+```
+python3 analysis/backfill_events.py     # only if the warehouse has a single week
+streamlit run analysis/app.py
+```
+
+It shows the week's headline counts, top scorers, points against minutes, a player's season
+line, the correction log and the backtest summary. `docs/evidence/streamlit-app.png` is a
+screenshot of it running against this warehouse at gameweek 16: 686 players with a row, 310
+of them playing, 921 points, which are the same numbers the brief reports.
+<!-- generated:analysis:end -->
+
 ## Design decisions and trade-offs
 
 Each has a short record in `docs/adr/`:
@@ -151,6 +239,32 @@ database, and cannot create or drop schemas (`db/init/01_roles.sql`). Secrets li
 `.env` and reach the workflow as environment variables; the OpenAI key is never written into
 the workflow JSON, and no node logs a request body. Column lists are explicit everywhere;
 there is no `SELECT *` in the repository.
+
+## Self-audit against the engineering standard
+
+One row per standard, with the evidence and an honest verdict. A row that is `partial` names
+what is missing; the next pass starts with the worst of them.
+
+| standard | verdict | evidence |
+| --- | --- | --- |
+| Security: parameterised queries | met | every statement in `sql/` takes `$n` and is bound by the node or by psycopg2; no value is concatenated into SQL anywhere (`grep -rn "format(\|f\"" sql/` is empty) |
+| Security: no secret in code or logs | met | `config/pipeline.yml` holds no key; `AI_API_KEY` and `PGPASSWORD` come from the environment; `scripts/run_local.py` prints metrics, never a DSN |
+| Security: least privilege | met | the pipeline role owns DML only on `stg`, `ops`, `marts`; the dashboard opens `default_transaction_read_only=on`, so a bug in the page cannot write |
+| Security: no `SELECT *` | met | `grep -rn "select \*" sql/ workflow/nodes/ src/ scripts/ analysis/` returns nothing |
+| Principles: boundaries | met | SQL owns set logic, `workflow/nodes/*.js` own decisions, `src/build_workflow.py` owns the graph (ADR 0001); `analysis/` reads and never writes |
+| Principles: named isolation and the anomaly it prevents | met | writes run at READ COMMITTED; the two races that matter are guarded explicitly, `pg_advisory_xact_lock` for the one-brief-per-gameweek insert (ADR 0006) and an atomic increment for the breaker counter (ADR 0005), both tested under real concurrency |
+| Principles: nothing hardcoded | met | season, thresholds, timeouts, retry budget, model and analysis settings live in `config/pipeline.yml`; `sql/00_seed.sql` is generated from it |
+| Performance: p50/p95/p99 measured | met | `python3 scripts/run_local.py bench --iterations 40`: metrics query 10.28 / 15.92 / 19.86 ms, state 0.31 / 0.37 / 0.61 ms, corrections pass 0.48 / 0.53 / 0.74 ms, landing 0.37 / 0.66 / 0.69 ms. One backtest fold fits in 3.6 ms at the median, 4.1 ms at p95 |
+| Data: declared grain and keys | met | every table has a primary key on its grain (player-week, snapshot, brief per gameweek); `stg.player_event` is keyed `(season, gameweek, player_id)` and has range checks on minutes and points |
+| Data: quality rules with row counts | met | `sql/40_metrics.sql` reports squad size, players with a row, players who played, blanked players and the price-delta agreement rate; the brief states them |
+| Data: reconciliation between layers | met | `ops.correction` records every changed value before the upsert, and `python3 scripts/run_local.py verify` compares staged counts against the payloads they came from (4 invariants, 0 failures) |
+| Data: invariants tested | met | `tests/test_sql.py` races ten writers at the breaker and at the brief insert; `tests/test_corrections.py` proves an unchanged payload writes nothing |
+| Tests: what they prove | met | 20 node tests over the snippets (pick, gate, compose, validate, split), 14 pytest over SQL contracts, corrections and backtest leakage |
+| Tests: what is not covered | partial | the regenerated 37-node workflow has not been re-imported and re-executed in n8n since the correction nodes were added, so those two nodes are proven by `run_local` (same SQL) and by the node tests, not by a live n8n execution. The Ollama branch is exercised through `scripts/run_ollama_brief.py`, not through the n8n HTTP node |
+| Documentation: ADRs for real decisions | met | ten, `docs/adr/0001`-`0010`, each with the alternatives that were rejected |
+| Documentation: honest limitations | met | the limitations section names the short backtest window, the price/ownership leakage in the features, the 0.5B model, and the n8n gap above |
+| Writing: generated, not typed | met | README numbers come from `analysis/results.json` and the warehouse through `scripts/render_readme.py`; `analysis/report.md` is generated from the same JSON |
+| Writing: errors name cause and next action | met | e.g. `persist_brief` raises with a hint naming the compose step, and `export` says which gameweek was missing and which command produces one |
 
 ## Limitations
 
