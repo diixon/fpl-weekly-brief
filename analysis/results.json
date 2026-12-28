@@ -1,0 +1,181 @@
+{
+  "season": "2026/27",
+  "generated_by": "analysis/backtest.py",
+  "alpha": 1.0,
+  "folds": [
+    {
+      "gameweek": 3,
+      "train_rows": 610,
+      "test_rows": 626,
+      "model_mae": 1.2404,
+      "baseline_mae": 1.3059,
+      "model_rmse": 2.0122,
+      "baseline_rmse": 2.4505,
+      "model_top20_overlap": 0.25,
+      "baseline_top20_overlap": 0.1
+    },
+    {
+      "gameweek": 4,
+      "train_rows": 1236,
+      "test_rows": 654,
+      "model_mae": 1.2559,
+      "baseline_mae": 1.2773,
+      "model_rmse": 2.1159,
+      "baseline_rmse": 2.3413,
+      "model_top20_overlap": 0.35,
+      "baseline_top20_overlap": 0.25
+    },
+    {
+      "gameweek": 5,
+      "train_rows": 1890,
+      "test_rows": 659,
+      "model_mae": 1.2155,
+      "baseline_mae": 1.2382,
+      "model_rmse": 2.1867,
+      "baseline_rmse": 2.3437,
+      "model_top20_overlap": 0.1,
+      "baseline_top20_overlap": 0.15
+    },
+    {
+      "gameweek": 6,
+      "train_rows": 2549,
+      "test_rows": 667,
+      "model_mae": 1.1959,
+      "baseline_mae": 1.2314,
+      "model_rmse": 2.0992,
+      "baseline_rmse": 2.2557,
+      "model_top20_overlap": 0.25,
+      "baseline_top20_overlap": 0.15
+    },
+    {
+      "gameweek": 7,
+      "train_rows": 3216,
+      "test_rows": 667,
+      "model_mae": 1.174,
+      "baseline_mae": 1.2587,
+      "model_rmse": 1.9693,
+      "baseline_rmse": 2.2145,
+      "model_top20_overlap": 0.25,
+      "baseline_top20_overlap": 0.1
+    },
+    {
+      "gameweek": 8,
+      "train_rows": 3883,
+      "test_rows": 668,
+      "model_mae": 1.2272,
+      "baseline_mae": 1.2878,
+      "model_rmse": 2.0912,
+      "baseline_rmse": 2.2919,
+      "model_top20_overlap": 0.2,
+      "baseline_top20_overlap": 0.1
+    },
+    {
+      "gameweek": 9,
+      "train_rows": 4551,
+      "test_rows": 669,
+      "model_mae": 1.0997,
+      "baseline_mae": 1.1201,
+      "model_rmse": 1.8748,
+      "baseline_rmse": 1.9845,
+      "model_top20_overlap": 0.35,
+      "baseline_top20_overlap": 0.1
+    },
+    {
+      "gameweek": 10,
+      "train_rows": 5220,
+      "test_rows": 670,
+      "model_mae": 1.1583,
+      "baseline_mae": 1.1281,
+      "model_rmse": 2.0417,
+      "baseline_rmse": 2.0781,
+      "model_top20_overlap": 0.2,
+      "baseline_top20_overlap": 0.15
+    },
+    {
+      "gameweek": 11,
+      "train_rows": 5890,
+      "test_rows": 672,
+      "model_mae": 1.2603,
+      "baseline_mae": 1.2649,
+      "model_rmse": 2.2521,
+      "baseline_rmse": 2.3366,
+      "model_top20_overlap": 0.15,
+      "baseline_top20_overlap": 0.0
+    },
+    {
+      "gameweek": 12,
+      "train_rows": 6562,
+      "test_rows": 674,
+      "model_mae": 1.1921,
+      "baseline_mae": 1.18,
+      "model_rmse": 2.1881,
+      "baseline_rmse": 2.2631,
+      "model_top20_overlap": 0.1,
+      "baseline_top20_overlap": 0.1
+    },
+    {
+      "gameweek": 13,
+      "train_rows": 7236,
+      "test_rows": 675,
+      "model_mae": 1.1326,
+      "baseline_mae": 1.1701,
+      "model_rmse": 1.9358,
+      "baseline_rmse": 2.0456,
+      "model_top20_overlap": 0.2,
+      "baseline_top20_overlap": 0.2
+    },
+    {
+      "gameweek": 14,
+      "train_rows": 7911,
+      "test_rows": 677,
+      "model_mae": 1.2177,
+      "baseline_mae": 1.2258,
+      "model_rmse": 2.138,
+      "baseline_rmse": 2.2114,
+      "model_top20_overlap": 0.2,
+      "baseline_top20_overlap": 0.15
+    },
+    {
+      "gameweek": 15,
+      "train_rows": 8588,
+      "test_rows": 679,
+      "model_mae": 1.2736,
+      "baseline_mae": 1.2259,
+      "model_rmse": 2.2448,
+      "baseline_rmse": 2.2255,
+      "model_top20_overlap": 0.2,
+      "baseline_top20_overlap": 0.1
+    },
+    {
+      "gameweek": 16,
+      "train_rows": 9267,
+      "test_rows": 683,
+      "model_mae": 1.1566,
+      "baseline_mae": 1.1564,
+      "model_rmse": 2.0911,
+      "baseline_rmse": 2.1471,
+      "model_top20_overlap": 0.25,
+      "baseline_top20_overlap": 0.15
+    }
+  ],
+  "summary": {
+    "folds": 14,
+    "first_gameweek": 3,
+    "last_gameweek": 16,
+    "model_mae": 1.2,
+    "baseline_mae": 1.2193,
+    "mae_improvement_pct": 1.59,
+    "folds_model_better": 10,
+    "model_top20_overlap": 0.2179,
+    "baseline_top20_overlap": 0.1286,
+    "fit_p50_ms": 3.6,
+    "fit_p95_ms": 4.1,
+    "fit_max_ms": 15.6
+  },
+  "limitations": [
+    "price, ownership and position are the player's attributes today, not in the week being predicted",
+    "the baseline is the player's own expanding mean points, which is a strong baseline for a low-scoring, high-variance target",
+    "a short window: 14 folds over gameweeks 3-16",
+    "no team-strength or fixture-difficulty features, which is where most of the signal is"
+  ]
+}
