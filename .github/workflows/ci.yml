@@ -1,0 +1,83 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    name: lint (ruff E9,F)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install ruff==0.17.8
+      - run: ruff check --select E9,F .
+
+  snippets:
+    name: snippets and workflow drift
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install pyyaml
+      - run: node --test tests/*.test.mjs
+      - run: python src/build_workflow.py --check
+
+  sql:
+    name: sql guards against postgres
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install psycopg2-binary pytest pyyaml pandas scikit-learn
+      - name: create the application role and database
+        env:
+          PGHOST: 127.0.0.1
+          PGUSER: postgres
+          PGPASSWORD: postgres
+        run: |
+          psql -c "create role fpl_app login password 'fpl_app';"
+          createdb -O fpl_app fpl
+      - name: apply the schema
+        env:
+          PGHOST: 127.0.0.1
+          PGPORT: "5432"
+          PGUSER: fpl_app
+          PGPASSWORD: fpl_app
+          PGDATABASE: fpl
+        run: python scripts/run_local.py init
+      - name: run the sql tests
+        env:
+          PGHOST: 127.0.0.1
+          PGPORT: "5432"
+          PGUSER: fpl_app
+          PGPASSWORD: fpl_app
+          PGDATABASE: fpl
+        run: python -m pytest tests -q
