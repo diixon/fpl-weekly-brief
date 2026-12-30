@@ -221,8 +221,6 @@ def cmd_run(conn, force_gameweek: int | None = None) -> None:
     metrics = metrics_row["metrics"]
 
     mode = model_mode()
-    prompt = snippet([{"fn": "buildPrompt", "args": {
-        "metrics": metrics, "model": CONFIG["model"]["name"], "maxWords": CONFIG["brief"]["max_words"]}}])[0]
 
     item = None
     if mode == "live":
