@@ -85,6 +85,12 @@ make run WORKFLOW_ID=<id>       # execute once (the import prints the id)
 make test                       # node --test + pytest
 ```
 
+Python packages for the tests and the local runner:
+
+```bash
+pip install -r requirements.txt   # pandas, psycopg2, PyYAML, scikit-learn, pytest
+```
+
 Without Docker, the SQL and the snippets run on their own:
 
 ```bash
@@ -273,7 +279,7 @@ what is missing; the next pass starts with the worst of them.
 | Data: quality rules with row counts | met | `sql/40_metrics.sql` reports squad size, players with a row, players who played, blanked players and the price-delta agreement rate; the brief states them |
 | Data: reconciliation between layers | met | `ops.correction` records every changed value before the upsert, and `python3 scripts/run_local.py verify` compares staged counts against the payloads they came from (4 invariants, 0 failures) |
 | Data: invariants tested | met | `tests/test_sql.py` races ten writers at the breaker and at the brief insert; `tests/test_corrections.py` proves an unchanged payload writes nothing |
-| Tests: what they prove | met | 20 node tests over the snippets (pick, gate, compose, validate, split), 14 pytest over SQL contracts, corrections and backtest leakage |
+| Tests: what they prove | met | 20 node tests over the snippets (pick, gate, compose, validate, split), 16 pytest over SQL contracts, corrections and backtest leakage (4 of them skip when the warehouse has no staged gameweek) |
 | Tests: what is not covered | partial | the model branch is exercised through `scripts/run_ollama_brief.py`, not through the n8n HTTP node, and Slack delivery has never been sent. Everything else, including the four correction nodes, has now run in n8n itself (execution 19) |
 | Documentation: ADRs for real decisions | met | ten, `docs/adr/0001`-`0010`, each with the alternatives that were rejected |
 | Documentation: honest limitations | met | the limitations section names the short backtest window, the price/ownership leakage in the features, the 0.5B model, and the n8n gap above |

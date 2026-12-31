@@ -1,0 +1,7 @@
+# Python packages used by the tests, the local runner (scripts/run_local.py)
+# and the analysis scripts. The workflow itself runs inside n8n.
+pandas>=2.0
+psycopg2-binary>=2.9
+PyYAML>=6.0
+scikit-learn>=1.3
+pytest>=8.0
